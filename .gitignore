@@ -3,6 +3,7 @@
 **/TestResults/
 .vs/
 .vscode/
+.azure/
 *.user
 *.suo
 .env
@@ -22,6 +23,8 @@
 *.tmp
 *.json
 *.jsonl
+*.bicepparam
+!infra/main.example.bicepparam
 !global.json
 !packages.lock.json
 /artifacts/

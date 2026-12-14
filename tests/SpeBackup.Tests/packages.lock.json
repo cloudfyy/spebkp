@@ -186,6 +186,11 @@
           "Microsoft.TestPlatform.ObjectModel": "18.8.1"
         }
       },
+      "Serilog": {
+        "type": "Transitive",
+        "resolved": "4.3.0",
+        "contentHash": "+cDryFR0GRhsGOnZSKwaDzRRl4MupvJ42FhCE4zhQRVanX0Jpg6WuCBk59OVhVDPmab1bB+nRykAnykYELA9qQ=="
+      },
       "System.ClientModel": {
         "type": "Transitive",
         "resolved": "1.11.0",
@@ -257,7 +262,8 @@
         "dependencies": {
           "Azure.Identity": "[1.21.0, )",
           "Azure.Security.KeyVault.Secrets": "[4.8.0, )",
-          "Azure.Storage.Blobs": "[12.29.1, )"
+          "Azure.Storage.Blobs": "[12.29.1, )",
+          "Serilog": "[4.3.0, )"
         }
       }
     }

@@ -1,0 +1,68 @@
+#requires -Version 7.5
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('Hourly', 'Daily', 'Monthly', 'Probe', 'Restore')]
+    [string] $Operation,
+    [switch] $Apply,
+    [string] $ConfigDirectory = '/etc/spe-backup',
+    [string] $ApplicationPath = (Join-Path $PSScriptRoot 'app' 'SpeBackup.dll')
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+if ($Apply -and $Operation -ne 'Restore') { throw 'Apply is only for a restore.' }
+
+$app = (Resolve-Path -LiteralPath $ApplicationPath).ProviderPath
+$config = Get-Content -Raw -LiteralPath (Join-Path $ConfigDirectory 'worker.json') |
+    ConvertFrom-Json -AsHashtable -DateKind String
+$role = if ($Operation -eq 'Restore') { 'restore' } else { 'backup' }
+$settings = $config[$role]
+if ($null -eq $settings -or $null -eq $settings.environment) { throw "Missing $role worker configuration." }
+
+$prefix = "SPE_$($role.ToUpperInvariant())"
+$keys = @('SPE_CLOUD', 'SPE_TENANT_ID', 'SPE_BLOB_URL', 'SPE_STATE_CONTAINER',
+    'SPE_ARCHIVE_CONTAINER', 'SPE_MI_CLIENT_ID', 'SPE_VAULT_URL', "${prefix}_CLIENT_ID", "${prefix}_SECRET_NAME")
+if ($settings.environment.Contains('SPE_LOG_CONTAINER')) {
+    $keys += 'SPE_LOG_CONTAINER'
+} else {
+    $env:SPE_LOG_CONTAINER = $null
+}
+foreach ($key in $keys) {
+    $value = $settings.environment[$key]
+    if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { throw "Missing required runtime setting $key." }
+    [Environment]::SetEnvironmentVariable($key, $value, 'Process')
+}
+$env:SPE_SCRATCH_DIR = '/var/lib/spe-backup/scratch'
+$env:SPE_LOG_DIR = '/var/lib/spe-backup/logs'
+
+if ($Operation -eq 'Restore') {
+    $request = Get-Content -Raw -LiteralPath (Join-Path $ConfigDirectory 'restore.json') |
+        ConvertFrom-Json -AsHashtable -DateKind String
+    $selection = @('checkpoint', 'month', 'at') | Where-Object { $request.Contains($_) }
+    if (@($selection).Count -ne 1 -or $request.source -cnotmatch '^b![a-zA-Z0-9_-]+$' -or
+        $request.target -cnotmatch '^b![a-zA-Z0-9_-]+$') {
+        throw 'Restore requires a source, a target, and exactly one checkpoint, month, or UTC timestamp.'
+    }
+    $cliArgs = @($app, 'restore', '--container', $request.source, '--target-container', $request.target, "--$selection", $request[$selection])
+    foreach ($option in @('path', 'into', 'conflict')) {
+        if ($request.Contains($option)) { $cliArgs += "--$option", $request[$option] }
+    }
+    if ($Apply) { $cliArgs += '--apply' }
+    & dotnet @cliArgs
+    if ($LASTEXITCODE -ne 0) { throw "SPE restore failed (exit $LASTEXITCODE)." }
+    return
+}
+
+$containers = @($settings.containers)
+if ($containers.Count -eq 0 -or @($containers | Where-Object { $_ -cnotmatch '^b![a-zA-Z0-9_-]+$' }).Count -ne 0) {
+    throw 'Configure at least one valid backup container ID on the worker.'
+}
+if ($Operation -eq 'Probe') {
+    & dotnet $app list --container $containers[0]
+    if ($LASTEXITCODE -ne 0) { throw "Worker Blob probe failed (exit $LASTEXITCODE)." }
+    return
+}
+
+& (Join-Path $PSScriptRoot 'Invoke-SpeBackup.ps1') -ApplicationPath $app -ContainerId $containers `
+    -Schedule $Operation -CaptureAccess:($settings.captureAccess -eq $true) -SealPreviousUtcMonth:($Operation -eq 'Monthly')

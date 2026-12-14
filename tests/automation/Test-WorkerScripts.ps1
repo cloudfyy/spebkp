@@ -1,0 +1,105 @@
+#requires -Version 7.5
+$ErrorActionPreference = 'Stop'
+$root = Split-Path (Split-Path $PSScriptRoot)
+$scripts = Join-Path $root 'scripts'
+$fixture = Join-Path ([IO.Path]::GetTempPath()) "spe-tests-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $fixture | Out-Null
+$app = Join-Path $fixture 'SpeBackup.dll'
+$config = Join-Path $fixture 'worker.json'
+$restore = Join-Path $fixture 'restore.json'
+$fixtureState = @{ calls = [Collections.Generic.List[object]]::new(); points = @() }
+
+function dotnet {
+    $fixtureState.calls.Add([pscustomobject]@{
+        Arguments = @($args)
+        Identity = $env:SPE_MI_CLIENT_ID
+        LogContainer = $env:SPE_LOG_CONTAINER
+        LogDirectory = $env:SPE_LOG_DIR
+    })
+    $global:LASTEXITCODE = 0
+    switch ($args[1]) {
+        'list' { @{ checkpoints = $fixtureState.points } | ConvertTo-Json -Depth 3 -Compress }
+        'seal' { '{"sealed":true}' }
+    }
+}
+
+function Assert-Test([bool] $pass, [string] $message) {
+    if (-not $pass) { throw $message }
+}
+
+try {
+    New-Item -ItemType File -Path $app | Out-Null
+    $environment = @{
+        SPE_CLOUD = 'china'
+        SPE_TENANT_ID = 'synthetic-tenant'
+        SPE_BLOB_URL = 'https://storage.example.invalid'
+        SPE_STATE_CONTAINER = 'state'
+        SPE_ARCHIVE_CONTAINER = 'archive'
+        SPE_LOG_CONTAINER = 'spe-logs'
+        SPE_VAULT_URL = 'https://vault.example.invalid'
+    }
+    $workerConfig = @{
+        backup = @{
+            containers = @('b!source')
+            environment = $environment + @{
+                SPE_MI_CLIENT_ID = 'backup-identity'
+                SPE_BACKUP_CLIENT_ID = 'backup-app'
+                SPE_BACKUP_SECRET_NAME = 'backup-secret-name'
+            }
+        }
+        restore = @{
+            environment = $environment + @{
+                SPE_MI_CLIENT_ID = 'restore-identity'
+                SPE_RESTORE_CLIENT_ID = 'restore-app'
+                SPE_RESTORE_SECRET_NAME = 'restore-secret-name'
+            }
+        }
+    }
+    $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
+    @{ source = 'b!source'; target = 'b!target'; at = '2000-01-01T00:00:00Z'; path = 'A folder/Note.txt' } |
+        ConvertTo-Json | Set-Content -LiteralPath $restore
+
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -ConfigDirectory $fixture -ApplicationPath $app
+    $preview = $fixtureState.calls[0]
+    Assert-Test ($preview.Identity -eq 'restore-identity' -and '--apply' -notin $preview.Arguments) 'Restore preview used the wrong identity or enabled writes.'
+    Assert-Test ($preview.LogContainer -eq 'spe-logs' -and $preview.LogDirectory -eq '/var/lib/spe-backup/logs') `
+        'Restore did not pass both log destinations to the CLI.'
+    Assert-Test ('A folder/Note.txt' -in $preview.Arguments -and '2000-01-01T00:00:00Z' -in $preview.Arguments) 'Restore input did not survive argument binding.'
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -Apply -ConfigDirectory $fixture -ApplicationPath $app
+    Assert-Test ('--apply' -in $fixtureState.calls[1].Arguments) 'Confirmed restore did not pass --apply.'
+
+    $now = [DateTimeOffset]::UtcNow
+    $thisMonth = [DateTimeOffset]::new($now.Year, $now.Month, 1, 0, 0, 0, [TimeSpan]::Zero)
+    $fixtureState.points = @(
+        @{ id = 'a' * 32; capturedAt = $thisMonth.AddMonths(-2).ToString('o') },
+        @{ id = 'b' * 32; capturedAt = $thisMonth.AddMonths(-1).ToString('o') },
+        @{ id = 'c' * 32; capturedAt = $thisMonth.AddSeconds(-1).ToString('o') },
+        @{ id = 'd' * 32; capturedAt = $thisMonth.ToString('o') }
+    )
+    $fixtureState.calls.Clear()
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Monthly -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
+    Assert-Test ($fixtureState.calls.Count -eq 2 -and $fixtureState.calls[0].Arguments[1] -eq 'list') 'Monthly ran an unexpected command.'
+    Assert-Test ($fixtureState.calls[1].Identity -eq 'backup-identity' -and $fixtureState.calls[1].LogContainer -eq 'spe-logs' -and
+        $fixtureState.calls[1].Arguments[1] -eq 'seal' -and
+        $fixtureState.calls[1].Arguments[-1] -eq ('c' * 32)) 'Monthly did not seal the last checkpoint of the previous UTC month.'
+    $fixtureState.points = @($fixtureState.points[0], $fixtureState.points[-1])
+    $fixtureState.calls.Clear()
+    $caught = $false
+    try {
+        & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Monthly -ConfigDirectory $fixture -ApplicationPath $app
+    } catch {
+        if ($_.Exception.Message -notmatch 'No committed checkpoint exists') { throw }
+        $caught = $true
+    }
+    Assert-Test ($caught -and $fixtureState.calls.Count -eq 1) 'Monthly selected a checkpoint outside the requested month.'
+
+    $workerConfig.backup.environment.Remove('SPE_LOG_CONTAINER')
+    $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
+    Assert-Test ($null -eq $fixtureState.calls[-1].LogContainer -and $fixtureState.calls[-1].LogDirectory -eq '/var/lib/spe-backup/logs') `
+        'A legacy worker configuration did not retain local-only logging.'
+    'PowerShell worker tests passed.'
+} finally {
+    Remove-Item -LiteralPath $app, $config, $restore -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $fixture
+}

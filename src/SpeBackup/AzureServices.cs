@@ -13,28 +13,48 @@ internal sealed record Cloud(Uri Graph, Uri Authority, string StorageSuffix, str
     public static readonly Cloud China = new(new Uri("https://microsoftgraph.chinacloudapi.cn/"), AzureAuthorityHosts.AzureChina,
         ".blob.core.chinacloudapi.cn", ".vault.azure.cn", [".sharepoint.cn"]);
 
+    public static readonly Cloud Global = new(new Uri("https://graph.microsoft.com/"), AzureAuthorityHosts.AzurePublicCloud,
+        ".blob.core.windows.net", ".vault.azure.net", [".sharepoint.com", ".1drv.com"]);
+
+    public static Cloud ForSetting(string? setting) => setting?.Trim().ToLowerInvariant() switch
+    {
+        null or "china" => China,
+        "global" => Global,
+        _ => throw new ToolException("SPE_CLOUD must be china or global.")
+    };
+
     public static bool IsSecure(Uri uri) =>
         uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort &&
         uri.UserInfo.Length == 0 && uri.Fragment.Length == 0;
+
+    public static Uri ServiceOrigin(string value, string suffix, string setting) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && IsSecure(uri) &&
+        uri.IdnHost.EndsWith(suffix, StringComparison.Ordinal) && uri.AbsolutePath == "/" && uri.Query.Length == 0
+            ? uri : throw new ToolException($"{setting} must be an HTTPS service origin in the selected cloud, without a path or SAS.");
 }
 
 internal sealed class AzureServices(Cloud cloud)
 {
     private readonly TokenCredential identity = CreateIdentity();
 
-    public IObjectStore Storage()
+    public (IObjectStore Objects, BlobContainerClient? Logs) Storage()
     {
-        var url = ServiceUri("SPE_BLOB_URL", cloud.StorageSuffix);
+        var url = Cloud.ServiceOrigin(Required("SPE_BLOB_URL"), cloud.StorageSuffix, "SPE_BLOB_URL");
         var state = ContainerName("SPE_STATE_CONTAINER");
         var archive = ContainerName("SPE_ARCHIVE_CONTAINER");
         if (state == archive)
             throw new ToolException("Use separate state and archive Blob containers.");
+        var logs = Environment.GetEnvironmentVariable("SPE_LOG_CONTAINER") is null ? null : ContainerName("SPE_LOG_CONTAINER");
+        if (logs == state || logs == archive)
+            throw new ToolException("SPE_LOG_CONTAINER must be separate from the state and archive Blob containers.");
         var options = new BlobClientOptions(BlobClientOptions.ServiceVersion.V2023_11_03)
         {
             Audience = new BlobAudience(url.GetLeftPart(UriPartial.Authority))
         };
         var service = new BlobServiceClient(url, identity, options);
-        return new AzureObjects(service.GetBlobContainerClient(state), service.GetBlobContainerClient(archive));
+        return (
+            new AzureObjects(service.GetBlobContainerClient(state), service.GetBlobContainerClient(archive)),
+            logs is null ? null : service.GetBlobContainerClient(logs));
     }
 
     public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct)
@@ -44,7 +64,8 @@ internal sealed class AzureServices(Cloud cloud)
         var secretName = Required($"SPE_{role}_SECRET_NAME");
         if (secretName.Length > 127 || !secretName.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
             throw new ToolException($"SPE_{role}_SECRET_NAME is not a valid Key Vault secret name.");
-        var vault = new SecretClient(ServiceUri("SPE_VAULT_URL", cloud.VaultSuffix), identity);
+        var vaultUrl = Cloud.ServiceOrigin(Required("SPE_VAULT_URL"), cloud.VaultSuffix, "SPE_VAULT_URL");
+        var vault = new SecretClient(vaultUrl, identity);
         var secret = (await vault.GetSecretAsync(secretName, cancellationToken: ct)).Value;
         if (string.IsNullOrEmpty(secret.Value))
             throw new ToolException("The configured Key Vault secret is empty.");
@@ -57,16 +78,9 @@ internal sealed class AzureServices(Cloud cloud)
 
     public static Func<Stream> ScratchFiles()
     {
-        var path = Required("SPE_SCRATCH_DIR");
-        if (!Path.IsPathFullyQualified(path) || !Directory.Exists(path))
-            throw new ToolException("SPE_SCRATCH_DIR must be an existing absolute path on protected storage.");
-        var fullPath = Path.GetFullPath(path);
-        for (var directory = new DirectoryInfo(fullPath); directory is not null; directory = directory.Parent)
-        {
-            var marker = Path.Combine(directory.FullName, ".git");
-            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) || Path.Exists(marker))
-                throw new ToolException("SPE_SCRATCH_DIR must be outside Git worktrees and cannot traverse a link.");
-        }
+        var fullPath = ProtectedDirectory(Required("SPE_SCRATCH_DIR"), "SPE_SCRATCH_DIR");
+        if (!Directory.Exists(fullPath))
+            throw new ToolException("SPE_SCRATCH_DIR must be an existing directory on protected storage.");
         return () =>
         {
             var options = new FileStreamOptions
@@ -80,6 +94,20 @@ internal sealed class AzureServices(Cloud cloud)
                 options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             return new FileStream(Path.Combine(fullPath, $"spe-{Format.NewId()}.tmp"), options);
         };
+    }
+
+    public static string ProtectedDirectory(string path, string setting)
+    {
+        if (!Path.IsPathFullyQualified(path))
+            throw new ToolException($"{setting} must be an absolute path on protected storage.");
+        var fullPath = Path.GetFullPath(path);
+        for (var directory = new DirectoryInfo(fullPath); directory is not null; directory = directory.Parent)
+        {
+            if ((directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) ||
+                Path.Exists(Path.Combine(directory.FullName, ".git")))
+                throw new ToolException($"{setting} must be outside Git worktrees and cannot traverse a link.");
+        }
+        return fullPath;
     }
 
     private static TokenCredential CreateIdentity() =>
@@ -106,11 +134,6 @@ internal sealed class AzureServices(Cloud cloud)
             throw new ToolException($"{name} must be a valid private Blob container name.");
         return value;
     }
-
-    private static Uri ServiceUri(string name, string suffix) =>
-        Uri.TryCreate(Required(name), UriKind.Absolute, out var uri) && Cloud.IsSecure(uri) &&
-        uri.IdnHost.EndsWith(suffix, StringComparison.Ordinal) && uri.AbsolutePath == "/" && uri.Query.Length == 0
-            ? uri : throw new ToolException($"{name} must be an HTTPS service origin in the selected cloud, without a path or SAS.");
 }
 
 internal sealed class AzureObjects(BlobContainerClient state, BlobContainerClient archive) : IObjectStore

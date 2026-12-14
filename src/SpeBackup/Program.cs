@@ -2,10 +2,11 @@ using System.Globalization;
 using System.Text.Json;
 using Azure;
 using Azure.Identity;
+using Azure.Storage.Blobs;
 using SpeBackup;
 
 const string usage = """
-    SharePoint Embedded Backup for Microsoft 365 operated by 21Vianet
+    SharePoint Embedded Backup (Azure China or Azure Global)
 
     backup  --container ID [--full | --daily] [--capture-access]
     list    --container ID
@@ -16,7 +17,10 @@ const string usage = """
 
     POINT is exactly one of --checkpoint ID|latest, --month YYYY-MM, or --at UTC.
     UTC is an ISO 8601 timestamp ending in Z. PATH is relative to the SPE drive root.
-    Restore is a dry run unless --apply is specified. Writes are never made to a global-cloud endpoint.
+    Restore is a dry run unless --apply is specified.
+    Set SPE_CLOUD to china (default) or global. All service endpoints must match that cloud.
+    Set SPE_LOG_DIR to override the local run log directory.
+    Set SPE_LOG_CONTAINER to also upload run logs to a separate private Blob container.
     """;
 
 if (args.Length == 0 || args is ["--help"] or ["-h"])
@@ -31,13 +35,19 @@ ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
     eventArgs.Cancel = true;
     stop.Cancel();
 };
+var startedAt = DateTimeOffset.UtcNow;
+Command? command = null;
+BlobContainerClient? logContainer = null;
+var outcome = new RunOutcome(1, FailureCategory.Unexpected);
 Console.CancelKeyPress += onCancel;
 try
 {
-    var command = Command.Parse(args);
+    command = Command.Parse(args);
     var ct = stop.Token;
-    var services = new AzureServices(Cloud.China);
-    var archive = new Archive(services.Storage(), Format.ScopeKey(command.Container));
+    var services = new AzureServices(Cloud.ForSetting(Environment.GetEnvironmentVariable("SPE_CLOUD")));
+    var storage = services.Storage();
+    logContainer = storage.Logs;
+    var archive = new Archive(storage.Objects, Format.ScopeKey(command.Container));
     using var http = new HttpClient(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
@@ -90,56 +100,62 @@ try
     }
 
     Console.WriteLine(JsonSerializer.Serialize(result, Format.Json));
+    outcome = new RunOutcome(0);
     return 0;
 }
 catch (ToolException error)
 {
-    Console.Error.WriteLine(error.Message);
-    return 1;
+    return ReportFailure(FailureCategory.Operation, error.Message);
 }
 catch (RequestFailedException error)
 {
-    Console.Error.WriteLine($"Azure data operation failed (HTTP {error.Status}). Check the service, RBAC, and network configuration.");
-    return 1;
+    return ReportFailure(FailureCategory.AzureData,
+        $"Azure data operation failed (HTTP {error.Status}). Check the service, RBAC, and network configuration.",
+        azureHttpStatus: error.Status > 0 ? error.Status : null);
 }
 catch (AuthenticationFailedException)
 {
-    Console.Error.WriteLine("Authentication failed. Check the managed identity, China-cloud app registration, and Key Vault secret.");
-    return 1;
+    return ReportFailure(FailureCategory.Authentication,
+        "Authentication failed. Check the managed identity, selected cloud's app registration, and Key Vault secret.");
 }
 catch (HttpRequestException)
 {
-    Console.Error.WriteLine("The Graph transfer failed. Check connectivity and retry from the last committed checkpoint or inspect the restore run.");
-    return 1;
+    return ReportFailure(FailureCategory.GraphTransfer,
+        "The Graph transfer failed. Check connectivity and retry from the last committed checkpoint or inspect the restore run.");
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested)
 {
-    Console.Error.WriteLine("Operation cancelled.");
-    return 130;
+    return ReportFailure(FailureCategory.Cancelled, "Operation cancelled.", exitCode: 130);
 }
 catch (OperationCanceledException)
 {
-    Console.Error.WriteLine("A service request timed out. Check connectivity and job duration.");
-    return 1;
+    return ReportFailure(FailureCategory.Timeout, "A service request timed out. Check connectivity and job duration.");
 }
 catch (JsonException)
 {
-    Console.Error.WriteLine("A service response or backup record is not in the expected JSON format.");
-    return 1;
+    return ReportFailure(FailureCategory.InvalidJson, "A service response or backup record is not in the expected JSON format.");
 }
 catch (IOException)
 {
-    Console.Error.WriteLine("An input/output operation failed. Check protected scratch capacity and connections.");
-    return 1;
+    return ReportFailure(FailureCategory.InputOutput, "An input/output operation failed. Check protected scratch capacity and connections.");
 }
 catch (UnauthorizedAccessException)
 {
-    Console.Error.WriteLine("Access to the configured scratch storage was denied.");
-    return 1;
+    return ReportFailure(FailureCategory.AccessDenied, "Access to the configured scratch storage was denied.");
 }
 finally
 {
     Console.CancelKeyPress -= onCancel;
+    if (command is not null)
+        await new OperationLog(Environment.GetEnvironmentVariable("SPE_LOG_DIR"), logContainer)
+            .WriteAsync(command, startedAt, outcome, Console.Error);
+}
+
+int ReportFailure(FailureCategory category, string message, int exitCode = 1, int? azureHttpStatus = null)
+{
+    outcome = new RunOutcome(exitCode, category, azureHttpStatus);
+    Console.Error.WriteLine(message);
+    return exitCode;
 }
 
 internal sealed record Command(

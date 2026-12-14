@@ -30,6 +30,12 @@
           "Azure.Storage.Common": "12.28.0"
         }
       },
+      "Serilog": {
+        "type": "Direct",
+        "requested": "[4.3.0, )",
+        "resolved": "4.3.0",
+        "contentHash": "+cDryFR0GRhsGOnZSKwaDzRRl4MupvJ42FhCE4zhQRVanX0Jpg6WuCBk59OVhVDPmab1bB+nRykAnykYELA9qQ=="
+      },
       "Azure.Core": {
         "type": "Transitive",
         "resolved": "1.55.0",

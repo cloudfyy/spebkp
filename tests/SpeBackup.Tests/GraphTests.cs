@@ -116,17 +116,43 @@ public sealed class GraphTests
         Assert.Equal(large.Length, (await Drive(client).WriteFileAsync("root", "Large.txt", null, large, default)).Size);
     }
 
-    [Fact]
-    public async Task Target_verification_reads_file_bytes_without_forwarding_authentication()
+    [Theory]
+    [InlineData(null, Graph, ".sharepoint.cn")]
+    [InlineData("global", "https://graph.microsoft.com", ".sharepoint.com")]
+    public async Task Target_verification_uses_the_selected_cloud_and_does_not_forward_authentication(
+        string? setting, string graph, string sharePointSuffix)
     {
+        var transfer = new Uri($"https://synthetic-transfer{sharePointSuffix}/file");
         using var client = Client(
-            _ => new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = Transfer } },
             request =>
             {
+                Assert.Equal(graph, request.RequestUri?.GetLeftPart(UriPartial.Authority));
+                Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+                return new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = transfer } };
+            },
+            request =>
+            {
+                Assert.Equal(transfer, request.RequestUri);
                 Assert.Null(request.Headers.Authorization);
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("test"u8.ToArray()) };
             });
-        Assert.Equal(Format.Hash(SHA256.HashData("test"u8)), await Drive(client).HashFileAsync("sample", default));
+        var drive = new GraphDrive(client, Cloud.ForSetting(setting), new FakeToken(graph), "b!fixture");
+        Assert.Equal(Format.Hash(SHA256.HashData("test"u8)), await drive.HashFileAsync("sample", default));
+    }
+
+    [Fact]
+    public void Storage_and_vault_must_match_the_selected_cloud()
+    {
+        var china = Cloud.ForSetting(null);
+        var global = Cloud.ForSetting("global");
+        var chinaBlob = $"https://synthetic{china.StorageSuffix}";
+        var globalVault = $"https://synthetic{global.VaultSuffix}";
+
+        Cloud.ServiceOrigin(chinaBlob, china.StorageSuffix, "SPE_BLOB_URL");
+        Cloud.ServiceOrigin(globalVault, global.VaultSuffix, "SPE_VAULT_URL");
+        Assert.Throws<ToolException>(() => Cloud.ServiceOrigin(chinaBlob, global.StorageSuffix, "SPE_BLOB_URL"));
+        Assert.Throws<ToolException>(() => Cloud.ServiceOrigin(globalVault, china.VaultSuffix, "SPE_VAULT_URL"));
+        Assert.Throws<ToolException>(() => Cloud.ForSetting("unknown"));
     }
 
     private static GraphDrive Drive(HttpClient client) => new(client, Cloud.China, new FakeToken(), "b!fixture");
@@ -157,11 +183,11 @@ public sealed class GraphTests
             Task.FromResult(handlers.Dequeue()(request));
     }
 
-    private sealed class FakeToken : TokenCredential
+    private sealed class FakeToken(string graph = Graph) : TokenCredential
     {
         public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken)
         {
-            Assert.Equal($"{Graph}/.default", Assert.Single(requestContext.Scopes));
+            Assert.Equal($"{graph}/.default", Assert.Single(requestContext.Scopes));
             return new AccessToken("synthetic-value", DateTimeOffset.UtcNow.AddMinutes(5));
         }
 
