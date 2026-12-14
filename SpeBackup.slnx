@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src\SpeBackup\SpeBackup.csproj" />
+  <Project Path="tests\SpeBackup.Tests\SpeBackup.Tests.csproj" />
+</Solution>

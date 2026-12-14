@@ -1,0 +1,171 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using Azure.Core;
+using SpeBackup;
+using Xunit;
+
+namespace SpeBackup.Tests;
+
+public sealed class GraphTests
+{
+    private const string Graph = "https://microsoftgraph.chinacloudapi.cn";
+    private static readonly Uri Transfer = new("https://synthetic-transfer" + Cloud.China.TransferSuffixes[0] + "/file");
+
+    [Fact]
+    public async Task Delta_honors_retry_after_and_uses_the_last_entry_from_all_pages()
+    {
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/root");
+                return Json("""{"id":"root"}""");
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/root/delta");
+                var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.Zero);
+                return response;
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/root/delta");
+                return Json($$$"""
+                    {"value":[{"id":"one","name":"Folder","parentReference":{"id":"root"},"folder":{}}],
+                      "@odata.nextLink":"{{{Graph}}}/v1.0/next"}
+                    """);
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/next");
+                return Json($$$"""{"value":[{"id":"one","deleted":{}}],"@odata.deltaLink":"{{{Graph}}}/v1.0/checkpoint"}""");
+            });
+        var delta = await Drive(client).ReadDeltaAsync(null, default);
+        Assert.Equal(ItemKind.Deleted, Assert.Single(delta.Entries).Value.Kind);
+        Assert.Equal($"{Graph}/v1.0/checkpoint", delta.Cursor);
+    }
+
+    [Fact]
+    public async Task Off_cloud_continuations_are_rejected_without_sending_a_request()
+    {
+        using var client = Client(
+            _ => Json("""{"id":"root"}"""),
+            _ => Json("""{"value":[],"@odata.nextLink":"https://external.example.invalid/v1.0/next"}"""));
+        var error = await Assert.ThrowsAsync<ToolException>(() => Drive(client).ReadDeltaAsync(null, default));
+        Assert.Contains("outside", error.Message);
+    }
+
+    [Fact]
+    public async Task Download_redirect_does_not_forward_bearer_and_source_etag_is_checked()
+    {
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/sample/content");
+                return new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = Transfer } };
+            },
+            request =>
+            {
+                Assert.Null(request.Headers.Authorization);
+                Assert.Equal(Transfer, request.RequestUri);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("a"u8.ToArray()) };
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/sample");
+                return Json("""{"id":"sample","size":1,"eTag":"\"changed\""}""");
+            });
+        using var file = new MemoryStream();
+        var item = new Entry("sample", ItemKind.File, "root", "Sample", 1, "\"initial\"");
+        var error = await Assert.ThrowsAsync<ToolException>(() => Drive(client).CopyFileAsync(item, file, default));
+        Assert.Contains("changed", error.Message);
+    }
+
+    [Fact]
+    public async Task Small_create_fails_on_conflict_and_large_upload_sends_exact_unauthenticated_ranges()
+    {
+        const int boundary = 32 * 320 * 1024;
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/root:/Sample.txt:/content");
+                Assert.Equal("*", Assert.Single(request.Headers.IfNoneMatch).Tag);
+                Assert.Contains("conflictBehavior=fail", request.RequestUri?.Query);
+                return Json("""{"id":"file","size":0,"file":{}}""", HttpStatusCode.Created);
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/root:/Large.txt:/createUploadSession");
+                return Json($$"""{"uploadUrl":"{{Transfer}}"}""");
+            },
+            request =>
+            {
+                CheckRange(request, 0, boundary - 1, boundary + 3);
+                return Json($$"""{"nextExpectedRanges":["{{boundary}}-"]}""", HttpStatusCode.Accepted);
+            },
+            request =>
+            {
+                CheckRange(request, boundary, boundary + 2, boundary + 3);
+                return Json($$$"""{"id":"large","size":{{{boundary + 3}}},"file":{}}""", HttpStatusCode.Created);
+            });
+        using var zero = new MemoryStream();
+        Assert.Equal("file", (await Drive(client).WriteFileAsync("root", "Sample.txt", null, zero, default)).Id);
+        using var large = new MemoryStream(new byte[boundary + 3]);
+        Assert.Equal(large.Length, (await Drive(client).WriteFileAsync("root", "Large.txt", null, large, default)).Size);
+    }
+
+    [Fact]
+    public async Task Target_verification_reads_file_bytes_without_forwarding_authentication()
+    {
+        using var client = Client(
+            _ => new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = Transfer } },
+            request =>
+            {
+                Assert.Null(request.Headers.Authorization);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("test"u8.ToArray()) };
+            });
+        Assert.Equal(Format.Hash(SHA256.HashData("test"u8)), await Drive(client).HashFileAsync("sample", default));
+    }
+
+    private static GraphDrive Drive(HttpClient client) => new(client, Cloud.China, new FakeToken(), "b!fixture");
+    private static HttpClient Client(params Func<HttpRequestMessage, HttpResponseMessage>[] calls) => new(new Responses(calls));
+
+    private static HttpResponseMessage Json(string content, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(content, Encoding.UTF8, "application/json") };
+
+    private static void AssertGraph(HttpRequestMessage request, string path)
+    {
+        Assert.Equal(path, request.RequestUri?.AbsolutePath);
+        Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+    }
+
+    private static void CheckRange(HttpRequestMessage request, long from, long to, long total)
+    {
+        Assert.Equal(Transfer, request.RequestUri);
+        Assert.Null(request.Headers.Authorization);
+        Assert.Equal(new ContentRangeHeaderValue(from, to, total), request.Content?.Headers.ContentRange);
+        Assert.Equal(to - from + 1, request.Content?.Headers.ContentLength);
+    }
+
+    private sealed class Responses(Func<HttpRequestMessage, HttpResponseMessage>[] calls) : HttpMessageHandler
+    {
+        private readonly Queue<Func<HttpRequestMessage, HttpResponseMessage>> handlers = new(calls);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(handlers.Dequeue()(request));
+    }
+
+    private sealed class FakeToken : TokenCredential
+    {
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Assert.Equal($"{Graph}/.default", Assert.Single(requestContext.Scopes));
+            return new AccessToken("synthetic-value", DateTimeOffset.UtcNow.AddMinutes(5));
+        }
+
+        public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(GetToken(requestContext, cancellationToken));
+    }
+}

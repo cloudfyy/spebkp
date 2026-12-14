@@ -1,0 +1,156 @@
+using System.Runtime.CompilerServices;
+using Azure;
+using Azure.Core;
+using Azure.Identity;
+using Azure.Security.KeyVault.Secrets;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+
+namespace SpeBackup;
+
+internal sealed record Cloud(Uri Graph, Uri Authority, string StorageSuffix, string VaultSuffix, string[] TransferSuffixes)
+{
+    public static readonly Cloud China = new(new Uri("https://microsoftgraph.chinacloudapi.cn/"), AzureAuthorityHosts.AzureChina,
+        ".blob.core.chinacloudapi.cn", ".vault.azure.cn", [".sharepoint.cn"]);
+
+    public static bool IsSecure(Uri uri) =>
+        uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort &&
+        uri.UserInfo.Length == 0 && uri.Fragment.Length == 0;
+}
+
+internal sealed class AzureServices(Cloud cloud)
+{
+    private readonly TokenCredential identity = CreateIdentity();
+
+    public IObjectStore Storage()
+    {
+        var url = ServiceUri("SPE_BLOB_URL", cloud.StorageSuffix);
+        var state = ContainerName("SPE_STATE_CONTAINER");
+        var archive = ContainerName("SPE_ARCHIVE_CONTAINER");
+        if (state == archive)
+            throw new ToolException("Use separate state and archive Blob containers.");
+        var options = new BlobClientOptions(BlobClientOptions.ServiceVersion.V2023_11_03)
+        {
+            Audience = new BlobAudience(url.GetLeftPart(UriPartial.Authority))
+        };
+        var service = new BlobServiceClient(url, identity, options);
+        return new AzureObjects(service.GetBlobContainerClient(state), service.GetBlobContainerClient(archive));
+    }
+
+    public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct)
+    {
+        var tenant = GuidValue("SPE_TENANT_ID");
+        var app = GuidValue($"SPE_{role}_CLIENT_ID");
+        var secretName = Required($"SPE_{role}_SECRET_NAME");
+        if (secretName.Length > 127 || !secretName.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
+            throw new ToolException($"SPE_{role}_SECRET_NAME is not a valid Key Vault secret name.");
+        var vault = new SecretClient(ServiceUri("SPE_VAULT_URL", cloud.VaultSuffix), identity);
+        var secret = (await vault.GetSecretAsync(secretName, cancellationToken: ct)).Value;
+        if (string.IsNullOrEmpty(secret.Value))
+            throw new ToolException("The configured Key Vault secret is empty.");
+        var credential = new ClientSecretCredential(tenant, app, secret.Value, new ClientSecretCredentialOptions
+        {
+            AuthorityHost = cloud.Authority
+        });
+        return new GraphDrive(http, cloud, credential, container);
+    }
+
+    public static Func<Stream> ScratchFiles()
+    {
+        var path = Required("SPE_SCRATCH_DIR");
+        if (!Path.IsPathFullyQualified(path) || !Directory.Exists(path))
+            throw new ToolException("SPE_SCRATCH_DIR must be an existing absolute path on protected storage.");
+        var fullPath = Path.GetFullPath(path);
+        for (var directory = new DirectoryInfo(fullPath); directory is not null; directory = directory.Parent)
+        {
+            var marker = Path.Combine(directory.FullName, ".git");
+            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) || Path.Exists(marker))
+                throw new ToolException("SPE_SCRATCH_DIR must be outside Git worktrees and cannot traverse a link.");
+        }
+        return () =>
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            return new FileStream(Path.Combine(fullPath, $"spe-{Format.NewId()}.tmp"), options);
+        };
+    }
+
+    private static TokenCredential CreateIdentity() =>
+        new ManagedIdentityCredential(Environment.GetEnvironmentVariable("SPE_MI_CLIENT_ID") is { } value
+            ? ManagedIdentityId.FromUserAssignedClientId(RequireGuid(value, "SPE_MI_CLIENT_ID"))
+            : ManagedIdentityId.SystemAssigned);
+
+    private static string Required(string name) =>
+        Environment.GetEnvironmentVariable(name) is { } value && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim() : throw new ToolException($"Set {name} in the runtime environment.");
+
+    private static string GuidValue(string name) => RequireGuid(Required(name), name);
+
+    private static string RequireGuid(string value, string name) =>
+        Guid.TryParseExact(value, "D", out var guid) && guid != Guid.Empty
+            ? guid.ToString("D") : throw new ToolException($"{name} must be a non-empty GUID.");
+
+    private static string ContainerName(string name)
+    {
+        var value = Required(name);
+        if (value.Length is < 3 or > 63 || value[0] == '-' || value[^1] == '-' ||
+            value.Contains("--", StringComparison.Ordinal) ||
+            !value.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-'))
+            throw new ToolException($"{name} must be a valid private Blob container name.");
+        return value;
+    }
+
+    private static Uri ServiceUri(string name, string suffix) =>
+        Uri.TryCreate(Required(name), UriKind.Absolute, out var uri) && Cloud.IsSecure(uri) &&
+        uri.IdnHost.EndsWith(suffix, StringComparison.Ordinal) && uri.AbsolutePath == "/" && uri.Query.Length == 0
+            ? uri : throw new ToolException($"{name} must be an HTTPS service origin in the selected cloud, without a path or SAS.");
+}
+
+internal sealed class AzureObjects(BlobContainerClient state, BlobContainerClient archive) : IObjectStore
+{
+    public async Task<BlobRead?> OpenAsync(Area area, string key, CancellationToken ct)
+    {
+        try
+        {
+            var value = (await Container(area).GetBlobClient(key).DownloadStreamingAsync(cancellationToken: ct)).Value;
+            return new BlobRead(value.Content, value.Details.ETag.ToString(), value.Details.ContentLength);
+        }
+        catch (RequestFailedException error) when (error.Status == 404 && error.ErrorCode == "BlobNotFound")
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool> PutAsync(Area area, string key, Stream body, string? ifMatch, CancellationToken ct)
+    {
+        var conditions = ifMatch is null
+            ? new BlobRequestConditions { IfNoneMatch = ETag.All }
+            : new BlobRequestConditions { IfMatch = new ETag(ifMatch) };
+        try
+        {
+            await Container(area).GetBlobClient(key)
+                .UploadAsync(body, new BlobUploadOptions { Conditions = conditions }, ct);
+            return true;
+        }
+        catch (RequestFailedException error) when
+            ((error.Status, error.ErrorCode) is (412, "ConditionNotMet") or (409, "BlobAlreadyExists"))
+        {
+            return false;
+        }
+    }
+
+    public async IAsyncEnumerable<string> ListAsync(Area area, string prefix, [EnumeratorCancellation] CancellationToken ct)
+    {
+        await foreach (var blob in Container(area).GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, ct))
+            yield return blob.Name;
+    }
+
+    private BlobContainerClient Container(Area area) => area == Area.State ? state : archive;
+}
