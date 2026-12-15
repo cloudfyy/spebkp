@@ -48,7 +48,9 @@ $outputs = az deployment group create --resource-group $resourceGroup --mode Inc
 $hybrid = $outputs.hybridAutomation.value
 ```
 
-Connect through Bastion and follow the [Hybrid Worker installation steps](docs/configuration.md#install-the-worker).
+Configure the [backup and restore applications](docs/configuration.md#configure-the-backup-and-restore-apps),
+then connect through Bastion and follow the
+[Hybrid Worker installation steps](docs/configuration.md#install-the-worker).
 On the VM, after preparing the disk and staging the published files:
 
 ```bash

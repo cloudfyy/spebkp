@@ -54,12 +54,9 @@ private endpoints. In Global, Automation also uses Private Link by default.
 In China, the worker defaults to authenticated HTTPS through the firewall to
 reach Automation. Use normal service origins; private DNS handles routing.
 
-Use separate, existing Entra applications with administrator-consented
-application permission `FileStorageContainer.Selected`. Authorize each app on
-the SPE container type. Backup needs content read access, restore needs read
-and write access, and `--capture-access` additionally requires permission to
-read container-scoped grants. Put only the respective app credential in
-each private Key Vault, from an authorized client on the private network.
+Use separate Entra applications for backup and restore. See
+[SPE application setup](#configure-the-backup-and-restore-apps) for the
+Graph application role, container-type grants and credential setup.
 
 The backup identity can read and conditionally write state and archive
 blobs. The restore identity can read the archive, and read state and write
@@ -74,6 +71,105 @@ disabled.
 Never commit tenant configuration, credentials, the reference document,
 worker files, logs, manifests, or backups. Do not enable tracing of HTTP
 bodies, authorization headers, or signed URLs.
+
+## Configure the backup and restore apps
+
+The [initialization script](../scripts/Initialize-SpeApplication.ps1) runs
+one phase for one application at a time. Without `-Apply`, it previews only
+and does not contact Azure. Run it from PowerShell 7.5+ on an authorized
+host. Set `$cloud` to `china` or `global` and `$tenantId` to the consuming
+tenant. Use the same Azure CLI cloud and tenant for Entra and Key Vault
+operations. Do not copy app IDs, tenant settings or credentials into Git.
+
+Both apps need the Microsoft Graph **application** role
+`FileStorageContainer.Selected` with consuming-tenant admin consent.
+Container-type grants are separate and use no delegated permissions.
+Enable only the options used for the corresponding role:
+
+| Operation | Backup app | Restore app |
+|---|---|---|
+| Current file content and historical versions | `readContent` | `readContent`, `writeContent` |
+| Container properties (`-IncludeContainerProperties`) | Additional `read` | Additional `read`, `write` |
+| File metadata (`-IncludeFileMetadata`) | Additional `read` for column definitions | Additional `read` for column definitions; file writes use `writeContent` |
+| Access audit or comparison (`-IncludeAccess`) | Additional `enumeratePermissions` to capture grants | Additional `enumeratePermissions` to compare grants |
+
+These are container-type permissions, not Azure RBAC. Do not grant the
+backup app `writeContent`, or give either app `full` or membership-write
+permissions for these operations. Target provisioning uses a separate app.
+
+1. **Register the apps.** Set `$appSetup = @{ Cloud = $cloud; TenantId = $tenantId }`.
+   Preview each command by omitting `-Apply`. Apply with an identity
+   authorized to register applications and create their service principals.
+   The script requests the Graph application role but does not consent to it.
+   If registration is interrupted, inspect the intended app name in Entra
+   before retrying instead of creating duplicates.
+
+   ```powershell
+   $backup = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Backup -AppName 'SPE Backup' -Apply
+   $restore = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Restore -AppName 'SPE Restore' -Apply
+   ```
+
+2. **Grant administrator consent.** In Entra, review each app's requested
+   API permissions and confirm the only request is the Microsoft Graph
+   application role `FileStorageContainer.Selected`. An authorized
+   consuming-tenant administrator then grants consent in the portal or runs:
+
+   ```powershell
+   az ad app permission admin-consent --id $backup.SPE_BACKUP_CLIENT_ID
+   az ad app permission admin-consent --id $restore.SPE_RESTORE_CLIENT_ID
+   ```
+
+3. **Authorize both apps on the existing SPE container type.** The
+   [owning app](https://learn.microsoft.com/en-us/sharepoint/dev/embedded/build/register-application-permissions)
+   must already be authorized for `FileStorageContainerTypeReg.Selected` in
+   the consuming tenant. Set `$typeRegistrationId` and `$ownerAppId` for the
+   existing registration. Preview without `-Apply` and add only the flags
+   required by the table above. For apply, read the owning app password
+   privately as a `SecureString`; do not grant the backup or restore app
+   registration-management permissions.
+
+   ```powershell
+   $grantSetup = @{
+       ContainerTypeRegistrationId = $typeRegistrationId
+       OwningApplicationId = $ownerAppId
+   }
+   $ownerSecret = Read-Host 'Owning app password' -AsSecureString
+   .\scripts\Initialize-SpeApplication.ps1 @appSetup @grantSetup -Role Backup `
+       -ApplicationId $backup.SPE_BACKUP_CLIENT_ID -OwningAppSecret $ownerSecret -Apply
+   .\scripts\Initialize-SpeApplication.ps1 @appSetup @grantSetup -Role Restore `
+       -ApplicationId $restore.SPE_RESTORE_CLIENT_ID -OwningAppSecret $ownerSecret -Apply
+   $ownerSecret.Dispose()
+   ```
+
+   The script reads all existing grants and uses an ETag-conditional
+   registration update. It preserves unrelated grants and refuses to replace
+   a different grant for the requested app. Review an ETag conflict or
+   unconfirmed update before retrying. Grants can take up to an hour to
+   propagate.
+
+4. **Create and store the worker credentials.** Use the cloud- and
+   role-matching Vault origins from the deployment outputs. Set `$backupVault`
+   and `$restoreVault` to those origins. Run from a host that can reach the
+   private vaults, with permission to add an Entra credential and set the
+   corresponding Key Vault secret.
+
+   ```powershell
+   $backup = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Backup `
+       -ApplicationId $backup.SPE_BACKUP_CLIENT_ID -VaultUrl $backupVault -Apply
+   $restore = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Restore `
+       -ApplicationId $restore.SPE_RESTORE_CLIENT_ID -VaultUrl $restoreVault -Apply
+   ```
+
+   The script stores each password under a new secret name and returns the
+   `SPE_*_CLIENT_ID` and `SPE_*_SECRET_NAME`, never the password. The default
+   lifetime is 90 days. If storage is not confirmed, inspect the named Entra
+   credential and the target vault before retrying; the new credential may
+   still exist. Put only the returned IDs and secret names in the private
+   worker configuration. The Worker managed identities only need to read
+   their corresponding vaults.
+
+Validate the requested grants and perform a low-risk backup and restore in
+an authorized test container in the selected cloud before enabling schedules.
 
 ## Runtime environment
 

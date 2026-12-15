@@ -44,6 +44,7 @@ dotnet restore .\SpeBackup.slnx --locked-mode
 dotnet test .\SpeBackup.slnx -c Release --no-restore -warnaserror
 pwsh -NoProfile -File .\tests\automation\Test-WorkerScripts.ps1
 pwsh -NoProfile -File .\tests\automation\Test-Runbook.ps1
+pwsh -NoProfile -File .\tests\automation\Test-InitializeSpeApplication.ps1
 pwsh -NoProfile -File .\tests\automation\Test-PrivacyCheck.ps1
 ```
 
