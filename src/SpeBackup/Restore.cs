@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SpeBackup;
 
 internal enum RestoreAction { KeepFolder, CreateFolder, CreateFile, SkipFile, RenameFile, ReplaceFile }
@@ -7,29 +9,53 @@ internal sealed record RestoreStep(
 
 internal sealed record RestoreSummary(
     string Checkpoint, bool Applied, string? RunId, int FoldersCreated, int FoldersReused,
-    int FilesCreated, int FilesRenamed, int FilesReplaced, int FilesSkipped, int FilesVerified);
+    int FilesCreated, int FilesRenamed, int FilesReplaced, int FilesSkipped, int FilesVerified,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? HistoricalVersionId = null);
 
 internal sealed class RestoreEngine(
     Archive archive, ITargetDrive target, ScratchDisk? scratch, TextWriter diagnostics, TransferLimits? limits = null)
 {
-    public async Task<RestoreSummary> RunAsync(
+    private sealed record HistoricalCopy(Entry File, RestoreVersionBinding Binding);
+
+    public Task<RestoreSummary> RunAsync(
         Snapshot snapshot, string targetContainer, string? path, string? into, ConflictMode mode, bool apply, CancellationToken ct,
-        string? resumeId = null)
+        string? resumeId = null) =>
+        RunCoreAsync(snapshot, targetContainer, path, into, mode, apply, resumeId, historical: null, ct);
+
+    public async Task<RestoreSummary> RunVersionAsync(Snapshot snapshot, string targetContainer, string path, string into,
+        string versionId, bool apply, CancellationToken ct, string? resumeId = null)
+    {
+        if (!FileVersion.IsVersionId(versionId) || Format.SplitPath(path).Length == 0 || Format.SplitPath(into).Length == 0)
+            throw new ToolException("A historical restore requires a file path, a version ID and a destination prefix.");
+        var (file, history) = await archive.ReadFileHistoryAsync(snapshot, path, ct);
+        if (history.CurrentVersionId == versionId)
+            throw new ToolException("Use restore for the checkpoint's current file version.");
+        var version = Array.Find(history.PreviousVersions, item => item.Id == versionId)
+            ?? throw new ToolException("The requested historical version is absent from the chosen checkpoint.");
+        var reportHash = snapshot.Point.FileVersionsHash ?? throw new ToolException("The version report has no checksum.");
+        var historical = new HistoricalCopy(file with { Size = version.Size, Sha256 = version.Sha256, ETag = null, CTag = null, Modified = null },
+            new RestoreVersionBinding(versionId, reportHash));
+        return await RunCoreAsync(snapshot, targetContainer, path, into, ConflictMode.Skip, apply, resumeId, historical, ct);
+    }
+
+    private async Task<RestoreSummary> RunCoreAsync(Snapshot snapshot, string targetContainer, string? path, string? into,
+        ConflictMode mode, bool apply, string? resumeId, HistoricalCopy? historical, CancellationToken ct)
     {
         var rootId = await target.RootIdAsync(ct);
         if (!apply)
         {
             if (resumeId is not null)
                 throw new ToolException("Resuming a restore requires --apply.");
-            var preview = await PlanAsync(snapshot, rootId, path, into, mode, ct);
-            return Summarize(snapshot.Point.Id, preview, applied: false, runId: null, verified: 0);
+            var preview = await PlanAsync(snapshot, rootId, path, into, mode, historical, ct);
+            return Summarize(snapshot.Point.Id, preview, applied: false, runId: null, verified: 0, historical?.Binding.VersionId);
         }
         if (scratch is null)
             throw new ToolException("Applied restores require a protected scratch directory.");
 
         var runId = resumeId ?? Format.NewId();
-        var request = new RestoreRequest(snapshot.Point.Id, snapshot.Point.ManifestHash, targetContainer, rootId, path, into, mode);
-        var steps = resumeId is null ? await PlanAsync(snapshot, rootId, path, into, mode, ct) : null;
+        var request = new RestoreRequest(snapshot.Point.Id, snapshot.Point.ManifestHash, targetContainer, rootId, path, into, mode,
+            historical?.Binding);
+        var steps = resumeId is null ? await PlanAsync(snapshot, rootId, path, into, mode, historical, ct) : null;
         var resumed = steps is null;
         await using var job = new RestoreJournal(scratch, runId, resumed);
         if (steps is null)
@@ -56,12 +82,18 @@ internal sealed class RestoreEngine(
             }
         }
 
-        var started = await archive.WriteRestoreAuditAsync($"{runId}-started", new
+        if (historical is not null && (files.Count != 1 || files[0].Step.Action != RestoreAction.CreateFile ||
+            files[0].File != historical.File))
+            throw new ToolException("The historical restore plan does not match the selected file and version.");
+
+        // Historical runs are not completion audits for restoring current-file metadata.
+        var auditId = historical is null ? runId : $"version-{runId}";
+        var started = await archive.WriteRestoreAuditAsync($"{auditId}-started", new
             {
                 targetContainer,
                 startedAt = DateTimeOffset.UtcNow,
                 mode,
-                plan = Summarize(snapshot.Point.Id, steps, applied: false, runId: null, verified: 0)
+                plan = Summarize(snapshot.Point.Id, steps, applied: false, runId: null, verified: 0, historical?.Binding.VersionId)
             }, ct);
         if (!started && !resumed)
             throw new ToolException("Could not start the restore audit; nothing was written to SPE.");
@@ -84,8 +116,8 @@ internal sealed class RestoreEngine(
                     folderIds[file.Step.ParentPath], scratch, token);
                 verified[index] = (file.File.Id, targetId);
             }, ct);
-        var summary = Summarize(snapshot.Point.Id, steps, applied: true, runId, verified.Length);
-        var completed = await archive.WriteRestoreAuditAsync($"{runId}-completed", new
+        var summary = Summarize(snapshot.Point.Id, steps, applied: true, runId, verified.Length, historical?.Binding.VersionId);
+        var completed = await archive.WriteRestoreAuditAsync($"{auditId}-completed", new
             {
                 targetContainer,
                 completedAt = DateTimeOffset.UtcNow,
@@ -222,16 +254,11 @@ internal sealed class RestoreEngine(
     }
 
     private async Task<List<RestoreStep>> PlanAsync(
-        Snapshot snapshot, string rootId, string? path, string? into, ConflictMode mode, CancellationToken ct)
+        Snapshot snapshot, string rootId, string? path, string? into, ConflictMode mode, HistoricalCopy? historical, CancellationToken ct)
     {
         var tree = EntryTree.Build(snapshot.Point.RootId, snapshot.Entries);
         var prefix = Format.SplitPath(into);
-        string? selected = null;
-        if (path is not null)
-        {
-            selected = tree.Find(item => EqualPath(item.Path, path))?.Path
-                ?? throw new ToolException("The requested file or folder is absent from the chosen checkpoint.");
-        }
+        var selected = path is null ? null : EntryTree.FindPath(tree, path).Path;
         var folders = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [""] = rootId };
         var steps = new List<RestoreStep>();
         var parent = "";
@@ -261,6 +288,8 @@ internal sealed class RestoreEngine(
             var action = RestoreAction.CreateFile;
             if (current is not null)
             {
+                if (historical is not null)
+                    throw new ToolException("The historical restore destination already exists. Choose a different --into; nothing was overwritten.");
                 if (current.Kind != ItemKind.File)
                     throw new ToolException("A target folder is blocking a restored file path. Choose a different target path.");
                 switch (mode)
@@ -282,7 +311,7 @@ internal sealed class RestoreEngine(
                         break;
                 }
             }
-            steps.Add(new RestoreStep(destinationPath, destinationParent, name, item.Entry, current, action));
+            steps.Add(new RestoreStep(destinationPath, destinationParent, name, historical?.File ?? item.Entry, current, action));
         }
         if (versionCheck && !await target.IsVersioningEnabledAsync(ct))
             throw new ToolException("The target container did not report enabled versioning.");
@@ -319,18 +348,16 @@ internal sealed class RestoreEngine(
         throw new ToolException("Could not allocate an unused name for a restored file.");
     }
 
-    private static bool EqualPath(string left, string right) =>
-        string.Equals(left.Normalize(), right.Normalize(), StringComparison.OrdinalIgnoreCase);
-
     private static bool IsUnder(string path, string ancestor) =>
-        EqualPath(path, ancestor) || path.Normalize().StartsWith($"{ancestor.Normalize()}/", StringComparison.OrdinalIgnoreCase);
+        EntryTree.EqualPath(path, ancestor) || path.Normalize().StartsWith($"{ancestor.Normalize()}/", StringComparison.OrdinalIgnoreCase);
 
     private static string Join(string parent, string name) =>
         parent.Length == 0 ? name : name.Length == 0 ? parent : $"{parent}/{name}";
 
-    private static RestoreSummary Summarize(string checkpoint, List<RestoreStep> steps, bool applied, string? runId, int verified) =>
+    private static RestoreSummary Summarize(string checkpoint, List<RestoreStep> steps, bool applied, string? runId, int verified,
+        string? historicalVersionId) =>
         new(checkpoint, applied, runId, steps.Count(s => s.Action == RestoreAction.CreateFolder),
             steps.Count(s => s.Action == RestoreAction.KeepFolder), steps.Count(s => s.Action == RestoreAction.CreateFile),
             steps.Count(s => s.Action == RestoreAction.RenameFile), steps.Count(s => s.Action == RestoreAction.ReplaceFile),
-            steps.Count(s => s.Action == RestoreAction.SkipFile), verified);
+            steps.Count(s => s.Action == RestoreAction.SkipFile), verified, historicalVersionId);
 }

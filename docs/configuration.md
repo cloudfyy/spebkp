@@ -389,6 +389,39 @@ This feature archives historical versions; it does not replay a SharePoint
 version chain in a recovery container. Regular `restore` still restores
 only the checkpoint's current file content.
 
+## Recover one historical file version
+
+Use the committed checkpoint or monthly seal that captured the file
+history. List versions for the exact file path in that checkpoint:
+
+```powershell
+& $app list-file-versions --container $source --checkpoint $checkpoint --path 'Demo/Note.txt'
+```
+
+The listing reads only Blob Storage. It reports the current version ID when
+available, and each archived historical version's ID, size, and timestamp
+without printing author identities. For the current bytes, use regular
+`restore`. To recover a previous version, set `$versionId` to one of the
+listed historical IDs and `$target` to an existing authorized container:
+
+```powershell
+$versionRestore = @('restore-file-version', '--container', $source, '--checkpoint', $checkpoint,
+    '--path', 'Demo/Note.txt', '--version-id', $versionId, '--target-container', $target, '--into', 'Historical')
+
+& $app @versionRestore            # Preview
+& $app @versionRestore --apply    # Create Historical/Demo/Note.txt
+```
+
+This manual command requires a destination prefix and refuses to overwrite an
+existing item. It validates archived bytes before upload and hashes the new
+target file to verify the result. It restores only those bytes into a separate
+file, not the original authors, timestamps, permissions, or version chain.
+
+To resume an interrupted write on the same worker disk, repeat the same
+checkpoint (or `--month`), file path, version ID, target, and prefix, adding
+`--apply --resume $runId`. Historical restores have separate completion
+records and cannot be used with `restore-file-metadata`.
+
 ## Manual backup and restore
 
 Set `$app` to the published `SpeBackup` executable (`SpeBackup.exe` on

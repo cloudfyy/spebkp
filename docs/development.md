@@ -113,7 +113,10 @@ is also opt-in. It keeps original system-managed authors and times for
 audit and reapplies supported custom column values only to verified restored
 files.
 [Historical version capture](./configuration.md#back-up-retained-file-versions)
-can archive previous file bytes but does not change content restore.
+archives previous file bytes. A
+[historical file restore](./configuration.md#recover-one-historical-file-version)
+can recover one archived version as a separate new file without changing the
+checkpoint's current-file restore.
 
 Sensitivity-labeled files can restrict app-only writes. After process failure,
 backup resumes from the last committed checkpoint, not a saved Graph page.
@@ -151,6 +154,11 @@ version chain, that does not reproduce original version IDs, authors, or
 timestamps. Keep those values as audit evidence and validate target
 versioning and retention before considering replay. The existing
 `--conflict version` option is not a historical replay.
+
+Single-version recovery reuses the ordinary transfer engine. Its journal
+binds the selected version and version report checksum, and uses a separate
+schema so older clients cannot resume it as a current-file restore. Its
+completion records are not accepted by current-file metadata restore.
 
 ### Permission recovery constraints
 
@@ -222,6 +230,8 @@ policy in a test container for the selected cloud.
       receiving explicit approval.
 - [x] Back up the retained file versions exposed by Graph, including their
       bytes and available metadata.
+- [x] Recover a selected archived version as a new verified file without
+      overwriting existing content.
 - [ ] Replay archived versions in a new target history where supported,
       without claiming the original version IDs, authors or times are restored.
 - [x] Capture creation and modification authors and times, and custom column

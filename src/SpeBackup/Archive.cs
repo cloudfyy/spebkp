@@ -287,6 +287,15 @@ internal sealed class Archive(IObjectStore blobs, string scope)
         return report;
     }
 
+    public async Task<(Entry File, ArchivedFileVersions History)> ReadFileHistoryAsync(Snapshot snapshot, string path, CancellationToken ct)
+    {
+        var item = EntryTree.FindPath(EntryTree.Build(snapshot.Point.RootId, snapshot.Entries), path);
+        if (item.Entry.Kind != ItemKind.File)
+            throw new ToolException("Historical version selection requires a file path, not a folder.");
+        var report = await ReadFileVersionsAsync(snapshot, ct);
+        return (item.Entry, report.Files[item.Entry.Id]);
+    }
+
     public async Task<FileMetadataReport> ReadFileMetadataAsync(Snapshot snapshot, CancellationToken ct)
     {
         if (snapshot.Point.FileMetadataId is not { } id || snapshot.Point.FileMetadataHash is not { } hash)

@@ -31,7 +31,8 @@ internal sealed class OperationLog(string? localDirectory, BlobContainerClient? 
             "backup" when command.Full => "full",
             "backup" when command.Daily => "daily",
             "backup" => "auto",
-            "restore" or "restore-container-properties" or "restore-file-metadata" or "create-target" => command.Apply ? "apply" : "preview",
+            "restore" or "restore-container-properties" or "restore-file-metadata" or "restore-file-version" or "create-target" =>
+                command.Apply ? "apply" : "preview",
             _ => null
         };
         var (status, level) = outcome.ExitCode switch

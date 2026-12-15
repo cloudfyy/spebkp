@@ -611,6 +611,114 @@ public sealed class WorkflowTests : IDisposable
         Assert.Equal(point.Id, Assert.Single(head.Catalog.Points).Id);
     }
 
+    [Fact]
+    public async Task Historical_restore_previews_and_creates_only_the_chosen_copy_from_a_monthly_seal()
+    {
+        var (archive, storage, snapshot) = await CreateHistoryBackupAsync();
+        var monthly = await archive.SealAsync(snapshot, default);
+        storage.DropState();
+        var sealedPoint = await archive.ReadSnapshotAsync(new Selection(null, monthly.Point.CapturedAt.ToString("yyyy-MM"), null), default);
+        var (file, history) = await archive.ReadFileHistoryAsync(sealedPoint, "docs/note.txt", default);
+        Assert.Equal("note", file.Id);
+        Assert.Equal("3.0", history.CurrentVersionId);
+        Assert.Equal(new[] { "2.0", "1.0" }, history.PreviousVersions.Select(version => version.Id));
+
+        var target = new FakeTarget();
+        var originalFolder = await target.CreateFolderAsync("target", "Docs", default);
+        using (var original = new MemoryStream("on target"u8.ToArray()))
+            await target.WriteFileAsync(originalFolder.Id, "Note.txt", null, original, default);
+        var restore = new RestoreEngine(archive, target, Disk, TextWriter.Null);
+        Task<RestoreSummary> Run(bool apply, string version = "2.0") =>
+            restore.RunVersionAsync(sealedPoint, "b!target", "docs/note.txt", "Historical", version, apply, default);
+
+        var current = await Assert.ThrowsAsync<ToolException>(() => Run(true, "3.0"));
+        Assert.Contains("Use restore", current.Message);
+        var missing = await Assert.ThrowsAsync<ToolException>(() => Run(true, "4.0"));
+        Assert.Contains("absent", missing.Message);
+        var preview = await Run(false);
+        Assert.False(preview.Applied);
+        Assert.Equal("2.0", preview.HistoricalVersionId);
+        Assert.Equal(1, preview.FilesCreated);
+        Assert.Equal(1, target.Writes);
+        Assert.Null(await target.FindAsync("target", "Historical", default));
+        Assert.Empty(storage.Keys(Area.State, "restore-audit/"));
+
+        var applied = await Run(true);
+        Assert.Equal(1, applied.FilesVerified);
+        Assert.Equal("2.0", applied.HistoricalVersionId);
+        var prefix = Assert.IsType<TargetItem>(await target.FindAsync("target", "Historical", default));
+        var parent = Assert.IsType<TargetItem>(await target.FindAsync(prefix.Id, "Docs", default));
+        Assert.Equal("old", target.Files[(parent.Id, "Note.txt")]);
+        Assert.Equal("on target", target.Files[(originalFolder.Id, "Note.txt")]);
+        Assert.Equal(2, target.Writes);
+
+        var existing = await Assert.ThrowsAsync<ToolException>(() => Run(true));
+        Assert.Contains("Choose a different --into", existing.Message);
+        Assert.Equal(2, target.Writes);
+        var runId = Assert.IsType<string>(applied.RunId);
+        Assert.Single(storage.Keys(Area.State, "restore-audit/"),
+            key => key.EndsWith($"/version-{runId}-completed.json", StringComparison.Ordinal));
+        await Assert.ThrowsAsync<ToolException>(() => archive.ReadRestoreCompletionAsync(runId, default));
+    }
+
+    [Fact]
+    public async Task Historical_restore_rejects_corrupted_version_bytes_before_upload()
+    {
+        var (archive, storage, snapshot) = await CreateHistoryBackupAsync();
+        var hash = Format.Hash(SHA256.HashData("old"u8));
+        storage.Replace(Area.Archive, $"content/{hash[..2]}/{hash}", "bad"u8.ToArray());
+        var target = new FakeTarget();
+        var restore = new RestoreEngine(archive, target, Disk, TextWriter.Null);
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            restore.RunVersionAsync(snapshot, "b!target", "Docs/Note.txt", "Historical", "2.0", true, default));
+        Assert.Contains("SHA-256", error.Message);
+        Assert.Equal(0, target.Writes);
+        Assert.DoesNotContain(storage.Keys(Area.State, "restore-audit/"), key => key.EndsWith("-completed.json", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Historical_restore_resume_binds_the_version_and_reconciles_the_original_write()
+    {
+        var (archive, _, snapshot) = await CreateHistoryBackupAsync();
+        var target = new FakeTarget { AfterWrite = _ => throw new IOException("Synthetic lost historical upload response.") };
+        var restore = new RestoreEngine(archive, target, Disk, TextWriter.Null);
+        Task<RestoreSummary> Run(string versionId, string? runId = null) =>
+            restore.RunVersionAsync(snapshot, "b!target", "Docs/Note.txt", "Historical", versionId, true, default, runId);
+
+        await Assert.ThrowsAsync<IOException>(() => Run("2.0"));
+        var id = RestoreRunId();
+        target.AfterWrite = null;
+        var another = await Assert.ThrowsAsync<ToolException>(() => Run("1.0", id));
+        Assert.Contains("journal does not match", another.Message);
+        var ordinary = await Assert.ThrowsAsync<ToolException>(() =>
+            restore.RunAsync(snapshot, "b!target", "Docs/Note.txt", "Historical", ConflictMode.Skip, true, default, id));
+        Assert.Contains("journal does not match", ordinary.Message);
+        Assert.Equal(1, target.Writes);
+
+        var resumed = await Run("2.0", id);
+        Assert.Equal(id, resumed.RunId);
+        Assert.Equal(1, resumed.FilesVerified);
+        Assert.Equal(1, target.Writes);
+        Assert.Equal("old", Assert.Single(target.Files).Value);
+    }
+
+    private async Task<(Archive Archive, MemoryObjects Storage, Snapshot Snapshot)> CreateHistoryBackupAsync()
+    {
+        var storage = new MemoryObjects();
+        var archive = new Archive(storage, Format.ScopeKey("b!source"));
+        var source = new FakeSource
+        {
+            FileVersions = file => file.Id == "note"
+                ? new("3.0", [new("2.0", 3, null, null), new("1.0", 1, null, null)]) : new(null, []),
+            VersionBytes = version => version.Id == "2.0" ? "old"u8.ToArray() : "a"u8.ToArray()
+        };
+        source.Set("cursor", Folder("docs", "root", "Docs"), File("note", "docs", "Note.txt", "latest"),
+            File("other", "docs", "Other.txt", "another file"));
+        var point = await new BackupEngine(archive, source, Disk, TextWriter.Null)
+            .RunAsync(false, false, false, default, captureFileVersions: true);
+        return (archive, storage, await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default));
+    }
+
     private string RestoreRunId() =>
         Assert.Single(scratchDirectory.GetDirectories("restore-jobs").SelectMany(directory => directory.GetDirectories())).Name;
 

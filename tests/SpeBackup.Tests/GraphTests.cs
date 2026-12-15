@@ -925,6 +925,31 @@ public sealed class GraphTests
         Assert.False(captured.CaptureFileMetadata);
     }
 
+    [Fact]
+    public void Historical_file_commands_require_an_exact_path_and_disallow_overwriting()
+    {
+        string[] list = ["list-file-versions", "--container", "b!source", "--month", "2025-01"];
+        Assert.Throws<ToolException>(() => Command.Parse(list));
+        var listing = Command.Parse([..list, "--path", "Docs/Note.txt"]);
+        Assert.Equal("Docs/Note.txt", listing.Path);
+        Assert.Throws<ToolException>(() => Command.Parse([..list, "--path", "Docs/Note.txt", "--apply"]));
+
+        string[] restore = ["restore-file-version", "--container", "b!source", "--checkpoint", "latest",
+            "--target-container", "b!target", "--path", "Docs/Note.txt"];
+        Assert.Throws<ToolException>(() => Command.Parse([..restore, "--version-id", "2.0"]));
+        Assert.Throws<ToolException>(() => Command.Parse([..restore, "--into", "Historical", "--version-id", "current"]));
+        string[] valid = [..restore, "--into", "Historical", "--version-id", "2.0"];
+        var preview = Command.Parse(valid);
+        Assert.Equal("2.0", preview.VersionId);
+        Assert.False(preview.Apply);
+        Assert.Throws<ToolException>(() => Command.Parse([..valid, "--apply", "--conflict", "overwrite"]));
+        var id = Format.NewId();
+        Assert.Throws<ToolException>(() => Command.Parse([..valid, "--resume", id]));
+        var applied = Command.Parse([..valid, "--apply", "--resume", id]);
+        Assert.True(applied.Apply);
+        Assert.Equal(id, applied.ResumeId);
+    }
+
     private const string VersionedItemPath = "/v1.0/drives/b%21fixture/items/sourceFile";
     private const string VersionsPath = VersionedItemPath + "/versions";
 

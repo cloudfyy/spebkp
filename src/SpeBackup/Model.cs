@@ -110,6 +110,13 @@ internal static class Format
 
 internal static class EntryTree
 {
+    public static bool EqualPath(string left, string right) =>
+        string.Equals(left.Normalize(), right.Normalize(), StringComparison.OrdinalIgnoreCase);
+
+    public static TreeItem FindPath(List<TreeItem> tree, string path) =>
+        tree.Find(item => EqualPath(item.Path, path))
+        ?? throw new ToolException("The requested file or folder is absent from the chosen checkpoint.");
+
     public static List<TreeItem> Build(string rootId, IReadOnlyDictionary<string, Entry> entries, bool requireHashes = true)
     {
         if (!Format.IsId(rootId) || entries.ContainsKey(rootId))
