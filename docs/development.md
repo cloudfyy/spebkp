@@ -12,7 +12,7 @@ operator setup.
 |---|---|
 | CLI and configuration | [Program.cs](../src/SpeBackup/Program.cs), [AzureServices.cs](../src/SpeBackup/AzureServices.cs) |
 | SPE and backup workflow | [GraphDrive.cs](../src/SpeBackup/GraphDrive.cs), [Backup.cs](../src/SpeBackup/Backup.cs), [Archive.cs](../src/SpeBackup/Archive.cs) |
-| Restore and logs | [Restore.cs](../src/SpeBackup/Restore.cs), [OperationLog.cs](../src/SpeBackup/OperationLog.cs) |
+| Restore and logs | [Restore.cs](../src/SpeBackup/Restore.cs), [FileMetadataRestore.cs](../src/SpeBackup/FileMetadataRestore.cs), [OperationLog.cs](../src/SpeBackup/OperationLog.cs) |
 | Azure infrastructure | [main.bicep](../infra/main.bicep), [resource modules](../infra/modules), [schedules.bicep](../infra/schedules.bicep) |
 | Hybrid Worker | [PowerShell Runbook launcher](../infra/runbooks/hybrid-launcher.ps1), [worker dispatch](../scripts/Invoke-SpeHybridWorker.ps1), [backup schedule script](../scripts/Invoke-SpeBackup.ps1) |
 
@@ -102,12 +102,16 @@ staged diff privately before committing.
 Restore points capture observed current file bytes, folder structure, size,
 ETags, and last-modified metadata, not a transactional snapshot of a live
 drive. The tool does not copy native SharePoint version history, item-level
-permissions, sharing links, sensitivity labels, custom columns, or
-system-managed timestamps. File restore does not create containers or change
-their settings. Use the separate opt-in [target provisioning command](./configuration.md#create-a-recovery-target)
+permissions, sharing links, or sensitivity labels. File restore does not
+create containers or change their settings. Use the separate opt-in
+[target provisioning command](./configuration.md#create-a-recovery-target)
 or provide an existing authorized target. An opt-in
 [container property capture and restore](./configuration.md#back-up-and-restore-container-properties)
 handles supported metadata separately, without replaying access grants.
+[File metadata capture and restore](./configuration.md#back-up-and-restore-file-metadata)
+is also opt-in. It keeps original system-managed authors and times for
+audit and reapplies supported custom column values only to verified restored
+files.
 
 Sensitivity-labeled files can restrict app-only writes. After process failure,
 backup resumes from the last committed checkpoint, not a saved Graph page.
@@ -162,7 +166,7 @@ and [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-crea
       receiving explicit approval.
 - [ ] Back up native SharePoint file version history, including intermediate
       versions, and restore versions in order where supported.
-- [ ] Capture creation and modification authors and times, and custom column
+- [x] Capture creation and modification authors and times, and custom column
       values. Restore supported writable fields; retain system-managed values
       for audit.
 - [ ] Capture only unique, non-inherited item permissions and sharing settings.

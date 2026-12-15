@@ -8,18 +8,19 @@ using SpeBackup;
 const string usage = """
     SharePoint Embedded Backup (Azure China or Azure Global)
 
-    backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties]
+    backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties] [--capture-file-metadata]
     list    --container ID
     verify  --container ID POINT
     seal    --container ID (--checkpoint ID|latest | --at UTC)
     create-target --name NAME --container-type-id GUID [--apply]
     restore-container-properties --container ID POINT --target-container ID [--apply]
+    restore-file-metadata --container ID POINT --target-container ID --restore-run RUN_ID [--apply]
     restore --container ID POINT --target-container ID [--path PATH] [--into PATH]
             [--conflict skip|rename|overwrite|version] [--apply [--resume RUN_ID]]
 
     POINT is exactly one of --checkpoint ID|latest, --month YYYY-MM, or --at UTC.
     UTC is an ISO 8601 timestamp ending in Z. PATH is relative to the SPE drive root.
-    Restore, restore-container-properties, and create-target are dry runs unless --apply is specified.
+    All restore and create-target commands are dry runs unless --apply is specified.
     Set SPE_CLOUD to china (default) or global. All service endpoints must match that cloud.
     Set SPE_LOG_DIR to override the local run log directory.
     Set SPE_LOG_CONTAINER to also upload run logs to a separate private Blob container.
@@ -80,11 +81,13 @@ try
             var backupLimits = TransferLimits.FromEnvironment(scratch);
             var source = await services.DriveAsync(http, command.Container, "BACKUP", ct);
             var point = await new BackupEngine(archive, source, scratch, Console.Error, backupLimits)
-                .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct, command.CaptureContainerProperties);
+                .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct,
+                    command.CaptureContainerProperties, command.CaptureFileMetadata);
             result = new
             {
                 checkpoint = point.Id, point.CapturedAt, point.Full, point.Items,
-                hasAccessReport = point.AccessHash is not null, hasContainerProperties = point.ContainerPropertiesHash is not null
+                hasAccessReport = point.AccessHash is not null, hasContainerProperties = point.ContainerPropertiesHash is not null,
+                hasFileMetadata = point.FileMetadataHash is not null
             };
             break;
         case "list":
@@ -110,6 +113,16 @@ try
             var (propertyPoint, properties) = await archive.ReadContainerPropertiesAsync(command.Point, ct);
             var propertyTarget = await services.DriveAsync(http, propertyTargetId, "RESTORE", ct);
             result = await new ContainerPropertyRestore(propertyTarget).RunAsync(propertyPoint.Id, properties, command.Apply, ct);
+            break;
+        case "restore-file-metadata":
+            var metadataTargetId = command.Target ?? throw new ToolException("File metadata restore needs --target-container.");
+            var restoreRunId = command.RestoreRunId ?? throw new ToolException("File metadata restore needs --restore-run.");
+            var metadataPoint = await archive.ReadSnapshotAsync(command.Point, ct);
+            var fileMetadata = await archive.ReadFileMetadataAsync(metadataPoint, ct);
+            var completedRestore = await archive.ReadRestoreCompletionAsync(restoreRunId, ct);
+            var metadataTarget = await services.DriveAsync(http, metadataTargetId, "RESTORE", ct);
+            result = await new FileMetadataRestore(metadataTarget).RunAsync(metadataPoint, fileMetadata, completedRestore,
+                restoreRunId, command.Apply, ct);
             break;
         case "restore":
             var targetId = command.Target ?? throw new ToolException("Restore needs --target-container.");
@@ -194,18 +207,22 @@ int ReportFailure(FailureCategory category, string message, int exitCode = 1, in
 internal sealed record Command(
     string Name, string Container, string? Target, Selection Point, bool Full, bool Daily,
     bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId,
-    TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false)
+    TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false, bool CaptureFileMetadata = false,
+    string? RestoreRunId = null)
 {
     public static Command Parse(string[] args)
     {
         var (values, flags) = args[0] switch
         {
-            "backup" => (new[] { "--container" }, new[] { "--full", "--daily", "--capture-access", "--capture-container-properties" }),
+            "backup" => (new[] { "--container" },
+                new[] { "--full", "--daily", "--capture-access", "--capture-container-properties", "--capture-file-metadata" }),
             "list" => (new[] { "--container" }, Array.Empty<string>()),
             "verify" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
             "create-target" => (new[] { "--name", "--container-type-id" }, new[] { "--apply" }),
             "restore-container-properties" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container" },
+                new[] { "--apply" }),
+            "restore-file-metadata" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--restore-run" },
                 new[] { "--apply" }),
             "restore" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--path", "--into", "--conflict", "--resume" },
                 new[] { "--apply" }),
@@ -237,13 +254,13 @@ internal sealed record Command(
         if (container is null || !Format.IsContainer(container))
             throw new ToolException("--container requires a SharePoint Embedded container ID beginning with b!.");
         var target = options.GetValueOrDefault("--target-container");
-        if (args[0] is "restore" or "restore-container-properties" && !Format.IsContainer(target))
+        if (args[0] is "restore" or "restore-container-properties" or "restore-file-metadata" && !Format.IsContainer(target))
             throw new ToolException("--target-container requires an existing SPE container ID beginning with b!.");
 
         var checkpoint = options.GetValueOrDefault("--checkpoint");
         var month = options.GetValueOrDefault("--month");
         var at = options.GetValueOrDefault("--at");
-        if (args[0] is "verify" or "seal" or "restore" or "restore-container-properties" &&
+        if (args[0] is "verify" or "seal" or "restore" or "restore-container-properties" or "restore-file-metadata" &&
             new[] { checkpoint, month, at }.Count(s => s is not null) != 1)
             throw new ToolException("Choose exactly one supported point selector: --checkpoint, --month, or --at.");
         if (checkpoint is not null && checkpoint != "latest" && !Format.IsCheckpoint(checkpoint))
@@ -275,8 +292,12 @@ internal sealed record Command(
         var resume = options.GetValueOrDefault("--resume");
         if (resume is not null && (!apply || !Format.IsCheckpoint(resume)))
             throw new ToolException("--resume requires --apply and the restore run ID.");
+        var restoreRun = options.GetValueOrDefault("--restore-run");
+        if (args[0] == "restore-file-metadata" && !Format.IsCheckpoint(restoreRun))
+            throw new ToolException("--restore-run requires the run ID of a completed file restore.");
         return new Command(args[0], container, target, new Selection(checkpoint, month, instant),
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
-            path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"));
+            path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"),
+            CaptureFileMetadata: options.ContainsKey("--capture-file-metadata"), RestoreRunId: restoreRun);
     }
 }

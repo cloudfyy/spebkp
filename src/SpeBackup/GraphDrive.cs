@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -14,8 +15,9 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     private const int ChunkSize = 32 * 320 * 1024;
     private const string ItemFields = "id,name,parentReference,folder,file,deleted,size,eTag,cTag,lastModifiedDateTime";
     private const string ContainersPath = "storage/fileStorage/containers";
-    private string drive => $"drives/{ContainerSegment()}";
-    private string storage => $"{ContainersPath}/{ContainerSegment()}";
+    public string ContainerId => container ?? throw new ToolException("This operation requires an existing SPE container.");
+    private string drive => $"drives/{Segment(ContainerId)}";
+    private string storage => $"{ContainersPath}/{Segment(ContainerId)}";
     private long throttleUntil;
 
     public async Task<(string Id, string Status)> CreateTargetAsync(string displayName, Guid typeId, CancellationToken ct)
@@ -41,9 +43,6 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         if (response.StatusCode != HttpStatusCode.NoContent)
             throw new ToolException($"The SPE recovery target was created but activation failed (HTTP {(int)response.StatusCode}). Activate the reported container ID before restoring; do not repeat creation.");
     }
-
-    private string ContainerSegment() =>
-        container is not null ? Segment(container) : throw new ToolException("This operation requires an existing SPE container.");
 
     public async Task<Delta> ReadDeltaAsync(string? cursor, CancellationToken ct)
     {
@@ -214,22 +213,130 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         _ => throw new ToolException("Graph returned an invalid custom property flag.")
     };
 
-    private async Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct)
+    public async Task<Dictionary<string, JsonElement>> ReadColumnDefinitionsAsync(CancellationToken ct)
     {
-        var url = Endpoint($"{storage}/permissions");
+        var columns = await ReadContainerCollectionAsync("columns", "read container columns", ct);
+        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var column in columns)
+        {
+            if (Text(column, "name") is not { } name || !FileMetadataReport.IsColumnName(name) || !seen.Add(name))
+                throw new ToolException("Graph returned an invalid or ambiguous column name.");
+            result.Add(name, WithoutAnnotations(column));
+        }
+        return result;
+    }
+
+    public async Task<FileMetadataReport> CaptureFileMetadataAsync(
+        IReadOnlyCollection<Entry> files, int concurrency, CancellationToken ct)
+    {
+        var columns = await ReadColumnDefinitionsAsync(ct);
+        var captured = new ConcurrentDictionary<string, FileMetadata>(StringComparer.Ordinal);
+        await Parallel.ForEachAsync(files, new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = ct },
+            async (entry, token) =>
+            {
+                var (item, state) = await ReadFileAndFieldsAsync(entry.Id, token);
+                var unchanged = entry.CTag is not null ? Text(item, "cTag") == entry.CTag :
+                    entry.ETag is not null && state.Item.ETag == entry.ETag;
+                if (!unchanged || state.Item.Size != entry.Size)
+                    throw new ToolException("A file changed before its metadata could be captured. Retry backup without advancing the checkpoint.");
+
+                var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                var lookupIds = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                foreach (var name in columns.Keys)
+                {
+                    if (state.Fields.TryGetProperty(name, out var value))
+                        fields.Add(name, WithoutAnnotations(value));
+                    var lookupKey = name + "LookupId";
+                    if (!columns.ContainsKey(lookupKey) && state.Fields.TryGetProperty(lookupKey, out var lookup))
+                        lookupIds.Add(name, WithoutAnnotations(lookup));
+                }
+                if (!captured.TryAdd(entry.Id, new FileMetadata(MetadataTime(item, "createdDateTime"),
+                    MetadataTime(item, "lastModifiedDateTime"), MetadataIdentity(item, "createdBy"),
+                    MetadataIdentity(item, "lastModifiedBy"), fields, lookupIds)))
+                    throw new ToolException("File metadata capture returned a duplicate item.");
+            });
+        return new FileMetadataReport(ContainerId, columns, new Dictionary<string, FileMetadata>(captured, StringComparer.Ordinal));
+    }
+
+    public async Task<FileFieldState> ReadFileFieldsAsync(string itemId, CancellationToken ct) =>
+        (await ReadFileAndFieldsAsync(itemId, ct)).State;
+
+    public async Task PatchFileFieldsAsync(string itemId, string listItemETag, Dictionary<string, JsonElement> changes, CancellationToken ct)
+    {
+        using var response = await SendGraphAsync(HttpMethod.Patch, Endpoint($"{drive}/items/{Segment(itemId)}/listItem/fields"), ct,
+            () => JsonContent.Create(changes), ifMatch: listItemETag);
+        if (response.StatusCode == HttpStatusCode.PreconditionFailed)
+            throw new ToolException("The target file changed before its metadata could be updated (HTTP 412). Preview again; earlier updates may have applied.");
+        if (response.StatusCode != HttpStatusCode.OK)
+            throw new ToolException($"Could not update file column values (HTTP {(int)response.StatusCode}). Preview again; earlier updates may have applied.");
+    }
+
+    private async Task<(JsonElement Item, FileFieldState State)> ReadFileAndFieldsAsync(string id, CancellationToken ct)
+    {
+        var properties = await GetObjectAsync($"{drive}/items/{Segment(id)}?$expand=listItem($expand=fields)", "read file metadata", ct);
+        var item = ReadTarget(properties);
+        var listItem = Property(properties, "listItem");
+        var fields = Property(listItem, "fields");
+        if (item.Id != id || item.Kind != ItemKind.File || HasObject(properties, "deleted") || fields.ValueKind != JsonValueKind.Object)
+            throw new ToolException("Graph did not return the expected file and list item fields.");
+        return (properties, new FileFieldState(item, Text(listItem, "eTag") ?? Text(listItem, "@odata.etag"), fields));
+    }
+
+    private static DateTimeOffset? MetadataTime(JsonElement item, string name) => Property(item, name) switch
+    {
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        { ValueKind: JsonValueKind.String } value when value.TryGetDateTimeOffset(out var time) => time,
+        _ => throw new ToolException("Graph returned an invalid file metadata timestamp.")
+    };
+
+    private static JsonElement? MetadataIdentity(JsonElement item, string name) => Property(item, name) switch
+    {
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        { ValueKind: JsonValueKind.Object } identity => WithoutAnnotations(identity),
+        _ => throw new ToolException("Graph returned an invalid file metadata identity.")
+    };
+
+    private static JsonElement WithoutAnnotations(JsonElement value) =>
+        value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+            ? JsonSerializer.SerializeToElement(ProjectValue(value)) : value;
+
+    private static object ProjectValue(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Array)
+            return value.EnumerateArray().Select(ProjectValue).ToArray();
+        if (value.ValueKind != JsonValueKind.Object)
+            return value;
+
+        var properties = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var property in value.EnumerateObject())
+            if (!property.Name.Contains('@') && !properties.TryAdd(property.Name, ProjectValue(property.Value)))
+                throw new ToolException("Graph returned ambiguous properties in file metadata.");
+        return properties;
+    }
+
+    private Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct) =>
+        ReadContainerCollectionAsync("permissions", "read container-scoped permissions", ct);
+
+    private async Task<IReadOnlyList<JsonElement>> ReadContainerCollectionAsync(
+        string collection, string operation, CancellationToken ct)
+    {
+        var url = Endpoint($"{storage}/{collection}");
         var seen = new HashSet<Uri>();
-        var permissions = new List<JsonElement>();
+        var values = new List<JsonElement>();
         while (seen.Add(url))
         {
             using var response = await SendGraphAsync(HttpMethod.Get, url, ct);
-            Require(response, "read container-scoped permissions", HttpStatusCode.OK);
+            Require(response, operation, HttpStatusCode.OK);
             var page = await ReadObjectAsync(response, ct);
-            permissions.AddRange(ReadArray(page, "value").EnumerateArray());
-            if (Text(page, "@odata.nextLink") is not { } link)
-                return permissions;
+            values.AddRange(ReadArray(page, "value").EnumerateArray());
+            if (Property(page, "@odata.nextLink").ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+                return values;
+            var link = Text(page, "@odata.nextLink")
+                ?? throw new ToolException("Graph returned an invalid container collection page link.");
             url = GraphLink(link);
         }
-        throw new ToolException("Graph returned a repeated permissions page link.");
+        throw new ToolException("Graph returned a repeated container collection page link.");
     }
 
     public async Task<bool> IsVersioningEnabledAsync(CancellationToken ct)

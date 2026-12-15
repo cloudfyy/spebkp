@@ -520,6 +520,298 @@ public sealed class GraphTests
         Assert.True(Command.Parse([..valid, "--apply"]).Apply);
     }
 
+    [Theory]
+    [InlineData(null, Graph)]
+    [InlineData("global", "https://graph.microsoft.com")]
+    public async Task File_metadata_capture_follows_columns_pages_and_only_archives_declared_fields(string? setting, string graph)
+    {
+        var next = $"{graph}{MetadataColumnsPath}?$skiptoken=next";
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json($$$"""{"value":[{"name":"Title","readOnly":false,"text":{"maxLength":255}}],"@odata.nextLink":"{{{next}}}"}""");
+            },
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(next, request.RequestUri?.AbsoluteUri);
+                return Json("""{"value":[{"name":"Reviewer","personOrGroup":{},"@odata.type":"test"}]}""");
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/sourceFile");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                Assert.Equal("?$expand=listItem($expand=fields)", request.RequestUri?.Query);
+                return Json("""
+                    {
+                      "id":"sourceFile","file":{},"size":4,"cTag":"bytes-tag","eTag":"new-properties-tag",
+                      "createdDateTime":"2025-01-02T03:04:05Z","lastModifiedDateTime":"2025-01-02T04:05:06Z",
+                      "createdBy":{"user":{"displayName":"Synthetic Author"}},
+                      "lastModifiedBy":{"application":{"displayName":"Synthetic App"}},
+                      "@microsoft.graph.downloadUrl":"https://download.example.invalid",
+                      "listItem":{"fields":{
+                         "Title":"Archived title",
+                         "Reviewer":{"displayName":"Synthetic Reviewer","@odata.type":"identity"},
+                         "ReviewerLookupId":"7",
+                         "Unlisted":"Not captured"
+                      }}
+                    }
+                    """);
+            });
+        var drive = new GraphDrive(client, Cloud.ForSetting(setting), new FakeToken(graph), "b!fixture");
+        var report = await drive.CaptureFileMetadataAsync(
+            [new Entry("sourceFile", ItemKind.File, Size: 4, ETag: "old-properties-tag", CTag: "bytes-tag")], 1, default);
+        Assert.Equal("b!fixture", report.ContainerId);
+        Assert.Equal(new[] { "Reviewer", "Title" }, report.Columns.Keys.Order(StringComparer.Ordinal));
+        var file = Assert.Single(report.Files).Value;
+        Assert.Equal(new DateTimeOffset(2025, 1, 2, 3, 4, 5, TimeSpan.Zero), file.CreatedAt);
+        Assert.Equal(new DateTimeOffset(2025, 1, 2, 4, 5, 6, TimeSpan.Zero), file.ModifiedAt);
+        Assert.Equal("Synthetic Author", file.CreatedBy?.GetProperty("user").GetProperty("displayName").GetString());
+        Assert.Equal("Synthetic App", file.ModifiedBy?.GetProperty("application").GetProperty("displayName").GetString());
+        Assert.Equal("Archived title", file.Fields["Title"].GetString());
+        Assert.Equal("7", file.LookupIds["Reviewer"].GetString());
+        var saved = JsonSerializer.Serialize(report, Format.Json);
+        Assert.DoesNotContain("downloadUrl", saved);
+        Assert.DoesNotContain("Unlisted", saved);
+        Assert.DoesNotContain("@odata.", saved);
+    }
+
+    [Theory]
+    [InlineData("moved", null, "changed")]
+    [InlineData(null, "unrelated", "changed")]
+    [InlineData(null, null, "outside the configured Graph")]
+    public async Task File_metadata_capture_refuses_changed_files_and_cross_cloud_paging(string? ctag, string? etag, string message)
+    {
+        using var client = Client(
+            _ => ctag is null && etag is null
+                ? Json("""{"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/storage/fileStorage/containers/b!fixture/columns"}""")
+                : Json("""{"value":[]}"""),
+            _ => Json("""{"id":"sourceFile","file":{},"size":4,"cTag":"bytes-tag","eTag":"properties-tag","listItem":{"fields":{}}}"""));
+        var error = await Assert.ThrowsAsync<ToolException>(() => Drive(client).CaptureFileMetadataAsync(
+            [new Entry("sourceFile", ItemKind.File, Size: 4, ETag: etag, CTag: ctag)], 1, default));
+        Assert.Contains(message, error.Message);
+    }
+
+    [Theory]
+    [InlineData("preview")]
+    [InlineData("apply")]
+    [InlineData("conflict")]
+    [InlineData("unverified")]
+    public async Task File_metadata_restore_limits_writes_to_verified_files_and_compatible_columns(string mode)
+    {
+        var columns = MetadataColumns("""
+            [
+              {"name":"Title","readOnly":false,"text":{"maxLength":32}},
+              {"name":"Approved","readOnly":false,"boolean":{}},
+              {"name":"Score","readOnly":false,"number":{"minimum":0,"maximum":10}},
+              {"name":"Stage","readOnly":false,"choice":{"displayAs":"dropDownMenu","choices":["Todo","Done"]}},
+              {"name":"Stable","readOnly":false,"boolean":{}},
+              {"name":"Author","readOnly":false,"text":{}},
+              {"name":"Notes","readOnly":false,"text":{"appendChangesToExistingText":true}},
+              {"name":"Reviewer","readOnly":false,"personOrGroup":{}},
+              {"name":"OnlySource","readOnly":false,"text":{}},
+              {"name":"Nullable","readOnly":false,"text":{}},
+              {"name":"WrongType","readOnly":false,"text":{}},
+              {"name":"TooHigh","readOnly":false,"number":{"maximum":10}},
+              {"name":"Multi","readOnly":false,"choice":{"displayAs":"checkBoxes","choices":["Done"]}},
+              {"name":"Hidden","readOnly":false,"hidden":true,"text":{}}
+            ]
+            """);
+        var targetColumns = new Dictionary<string, JsonElement>(columns);
+        targetColumns.Remove("OnlySource");
+        targetColumns["WrongType"] = JsonSerializer.SerializeToElement(new { name = "WrongType", readOnly = false, number = new { } });
+        var file = SavedFields("""
+            {"Title":"Archive text","Approved":true,"Score":2,"Stage":"Done","Stable":true,
+             "Author":"Historical user","Notes":"Append text","Reviewer":"Synthetic Reviewer","OnlySource":"Unavailable",
+             "Nullable":null,"WrongType":"Not a number","TooHigh":11,"Multi":["Done"],"Hidden":"Audit only"}
+            """) with { LookupIds = new() { ["Reviewer"] = JsonSerializer.SerializeToElement("7") } };
+        var report = new FileMetadataReport("b!source", columns, new() { ["original"] = file, ["excluded"] = file });
+        var (snapshot, audit) = MetadataRestoreJob();
+        var apply = mode != "preview";
+        var hashes = 0;
+        var writes = 0;
+        var reads = 0;
+        var responses = new List<Func<HttpRequestMessage, HttpResponseMessage>>
+        {
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json(JsonSerializer.Serialize(new { value = targetColumns.Values }));
+            },
+            request =>
+            {
+                AssertGraph(request, MetadataItemPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                reads++;
+                return MetadataItem("""{"Title":"Target text","Stable":true,"TargetOnly":"Keep","Nullable":"Keep"}""");
+            },
+            request =>
+            {
+                AssertGraph(request, $"{MetadataItemPath}/content");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                hashes++;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("test") };
+            }
+        };
+        if (apply)
+        {
+            responses.Add(request =>
+            {
+                AssertGraph(request, $"{MetadataItemPath}/listItem/fields");
+                Assert.Equal(HttpMethod.Patch, request.Method);
+                Assert.Equal("\"list-tag\"", Assert.Single(request.Headers.IfMatch).ToString());
+                using var body = JsonDocument.Parse(Assert.IsAssignableFrom<HttpContent>(request.Content).ReadAsStream());
+                var fields = body.RootElement;
+                Assert.Equal(new[] { "Approved", "Score", "Stage", "Title" },
+                    fields.EnumerateObject().Select(field => field.Name).Order(StringComparer.Ordinal));
+                Assert.True(fields.GetProperty("Approved").GetBoolean());
+                Assert.Equal(2, fields.GetProperty("Score").GetInt32());
+                Assert.Equal("Done", fields.GetProperty("Stage").GetString());
+                Assert.Equal("Archive text", fields.GetProperty("Title").GetString());
+                writes++;
+                return mode == "conflict" ? Json("{}", HttpStatusCode.PreconditionFailed) : Json("{}");
+            });
+            if (mode != "conflict")
+                responses.Add(request =>
+                {
+                    AssertGraph(request, MetadataItemPath);
+                    Assert.Equal(HttpMethod.Get, request.Method);
+                    reads++;
+                    return mode == "unverified" ? MetadataItem("""{"Title":"Target text"}""") :
+                        MetadataItem("""{"Title":"Archive text","Approved":true,"Score":2.0,"Stage":"Done","TargetOnly":"Keep"}""");
+                });
+        }
+
+        using var client = Client(responses.ToArray());
+        var restore = new FileMetadataRestore(Drive(client));
+        if (mode is "conflict" or "unverified")
+        {
+            var error = await Assert.ThrowsAsync<ToolException>(() =>
+                restore.RunAsync(snapshot, report, audit, MetadataRunId, apply, default));
+            Assert.Contains(mode == "conflict" ? "HTTP 412" : "could not be verified", error.Message);
+            Assert.DoesNotContain("Archive text", error.Message);
+        }
+        else
+        {
+            var result = await restore.RunAsync(snapshot, report, audit, MetadataRunId, apply, default);
+            Assert.Equal(new FileMetadataRestoreResult(snapshot.Point.Id, MetadataRunId, apply, 1, 1, 4, 9), result);
+            Assert.DoesNotContain("Archive text", JsonSerializer.Serialize(result, Format.Json));
+        }
+        Assert.Equal(1, hashes);
+        Assert.Equal(apply ? 1 : 0, writes);
+        Assert.Equal(mode is "apply" or "unverified" ? 2 : 1, reads);
+    }
+
+    [Theory]
+    [InlineData("wrong-target")]
+    [InlineData("wrong-point")]
+    [InlineData("wrong-run")]
+    [InlineData("preview")]
+    [InlineData("duplicate-target")]
+    [InlineData("unknown-source")]
+    public async Task File_metadata_restore_refuses_unbound_or_invalid_completion_audits(string mismatch)
+    {
+        var (snapshot, audit) = MetadataRestoreJob();
+        audit = mismatch switch
+        {
+            "wrong-target" => audit with { TargetContainer = "b!other" },
+            "wrong-point" => audit with { Summary = audit.Summary with { Checkpoint = Format.NewId() } },
+            "wrong-run" => audit with { Summary = audit.Summary with { RunId = Format.NewId() } },
+            "preview" => audit with { Summary = audit.Summary with { Applied = false } },
+            "duplicate-target" => audit with
+            {
+                Summary = audit.Summary with { FilesCreated = 2, FilesVerified = 2 },
+                Verified = [..audit.Verified, new RestoredFile("excluded", "restored")]
+            },
+            "unknown-source" => audit with { Verified = [new RestoredFile("unknown", "restored")] },
+            _ => throw new InvalidOperationException()
+        };
+        using var client = Client();
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            new FileMetadataRestore(Drive(client)).RunAsync(snapshot, new("b!source", [], []), audit, MetadataRunId, true, default));
+        Assert.Contains("restore", error.Message);
+    }
+
+    [Theory]
+    [InlineData(null, "ETag")]
+    [InlineData("W/\"list-tag\"", "ETag")]
+    [InlineData("\"list-tag\"", "no longer matches")]
+    public async Task File_metadata_restore_never_writes_without_a_strong_condition_and_matching_content(string? etag, string reason)
+    {
+        const string schema = """[{"name":"Title","readOnly":false,"text":{"maxLength":32}}]""";
+        var (snapshot, audit) = MetadataRestoreJob();
+        using var client = Client(
+            _ => Json($$"""{"value":{{schema}}}"""),
+            _ => MetadataItem("""{"Title":"Target text"}""", etag),
+            request =>
+            {
+                AssertGraph(request, $"{MetadataItemPath}/content");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("edit") };
+            });
+        var report = new FileMetadataReport("b!source", MetadataColumns(schema), new() { ["original"] = SavedFields("""{"Title":"Archive text"}""") });
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            new FileMetadataRestore(Drive(client)).RunAsync(snapshot, report, audit, MetadataRunId, true, default));
+        Assert.Contains(reason, error.Message);
+    }
+
+    [Fact]
+    public void File_metadata_cli_requires_an_explicit_capture_flag_and_a_completed_restore_run()
+    {
+        string[] backup = ["backup", "--container", "b!source"];
+        Assert.False(Command.Parse(backup).CaptureFileMetadata);
+        Assert.True(Command.Parse([..backup, "--capture-file-metadata"]).CaptureFileMetadata);
+        string[] command = ["restore-file-metadata", "--container", "b!source", "--target-container", "b!fixture"];
+        Assert.Throws<ToolException>(() => Command.Parse([..command, "--restore-run", MetadataRunId]));
+        string[] point = [..command, "--checkpoint", "latest"];
+        Assert.Throws<ToolException>(() => Command.Parse(point));
+        Assert.Throws<ToolException>(() => Command.Parse([..point, "--restore-run", "invalid"]));
+        string[] valid = [..point, "--restore-run", MetadataRunId];
+        Assert.Equal(MetadataRunId, Command.Parse(valid).RestoreRunId);
+        Assert.False(Command.Parse(valid).Apply);
+        Assert.True(Command.Parse([..valid, "--apply"]).Apply);
+    }
+
+    private const string MetadataColumnsPath = "/v1.0/storage/fileStorage/containers/b%21fixture/columns";
+    private const string MetadataItemPath = "/v1.0/drives/b%21fixture/items/restored";
+    private static readonly string MetadataRunId = Format.NewId();
+
+    private static Dictionary<string, JsonElement> MetadataColumns(string columns)
+    {
+        using var document = JsonDocument.Parse(columns);
+        return document.RootElement.EnumerateArray().ToDictionary(column => column.GetProperty("name").GetString()
+            ?? throw new InvalidOperationException("The synthetic column needs a name."), column => column.Clone());
+    }
+
+    private static FileMetadata SavedFields(string fields) => new(null, null, null, null,
+        JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(fields) ?? throw new InvalidOperationException(), []);
+
+    private static (Snapshot Snapshot, RestoreCompletion Audit) MetadataRestoreJob()
+    {
+        var digest = Format.Hash(SHA256.HashData("test"u8));
+        var point = new Checkpoint(Format.NewId(), DateTimeOffset.UtcNow, "root", true, 2, digest);
+        var snapshot = new Snapshot(point, new()
+        {
+            ["original"] = new Entry("original", ItemKind.File, "root", "Note", 4, Sha256: digest),
+            ["excluded"] = new Entry("excluded", ItemKind.File, "root", "Already there", 4, Sha256: digest)
+        });
+        var summary = new RestoreSummary(point.Id, true, MetadataRunId, 0, 0, 1, 0, 0, 1, 1);
+        return (snapshot, new RestoreCompletion("b!fixture", summary, [new RestoredFile("original", "restored")]));
+    }
+
+    private static HttpResponseMessage MetadataItem(string fields, string? etag = "\"list-tag\"") => Json($$"""
+        {
+          "id":"restored","file":{},"size":4,"eTag":"\"drive-tag\"",
+          "listItem":{
+             "@odata.etag":{{JsonSerializer.Serialize(etag)}},
+             "fields":{{fields}}
+          }
+        }
+        """);
+
     private static HttpResponseMessage ContainerMetadata(
         Guid type, string name, bool ocr, string description = "Previous", string status = "active") =>
         Json(JsonSerializer.Serialize(new

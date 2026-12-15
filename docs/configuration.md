@@ -141,9 +141,10 @@ lock is in the same `scratch` directory.
    `workers[].environment` outputs, including `SPE_LOG_CONTAINER`. Add
    `SPE_TENANT_ID`, the role's `SPE_*_CLIENT_ID`, and its `SPE_*_SECRET_NAME`.
    Set `backup.containers` to an array of existing source SPE IDs. Optionally
-   set `backup.captureAccess` for the access audit or
-   `backup.captureContainerProperties` for restorable container properties.
-   Both switches are boolean and default to `false`. Include secret names,
+   set `backup.captureAccess` for the access audit,
+   `backup.captureContainerProperties` for restorable container properties,
+   or `backup.captureFileMetadata` for per-file metadata. These switches are
+   independent, are boolean, and default to `false`. Include secret names,
    not values.
 6. With no jobs running, run the installer as shown in the
    [README](../README.md#deploy). It restricts access to
@@ -268,6 +269,66 @@ and [update](https://learn.microsoft.com/graph/api/filestoragecontainer-update-c
 APIs in the selected tenant before relying on them, especially in Azure China.
 Permission and API errors are not treated as empty property sets. Keep these
 records out of Git and shared logs.
+
+## Back up and restore file metadata
+
+Set `--capture-file-metadata` for manual backups or
+`backup.captureFileMetadata: true` for scheduled backups (`-CaptureFileMetadata`
+when calling the schedule script directly). Each opted-in checkpoint reads
+the Graph column definitions and per-file metadata for **all live files**,
+including files whose bytes were unchanged. It captures creation and
+modification times and identities when available, declared column values,
+and returned lookup IDs. A failed read or changed content version stops the
+backup before it advances the catalog. These reads add Graph traffic;
+measure the backup duration before enabling capture on an hourly schedule.
+
+The private JSON report is stored under
+`spe-archive/file-metadata/<scope>/<checkpoint>.json`. `list` reports
+`hasFileMetadata`; `verify` checks the report's SHA-256 and file coverage.
+Monthly sealing retains the report reference. Checkpoints made without
+capture have no file metadata report, even if an earlier checkpoint had one.
+Reports can contain personal data and business values; protect them like
+file content and keep them out of Git and shared logs.
+
+Use the configured backup and restore apps with application
+`FileStorageContainer.Selected` and the required SPE container-type
+permissions to read columns and file contents and, for apply, update
+file fields. Create the required target columns first. Run the commands
+on an authorized host with private archive and state access:
+
+```powershell
+& $app backup --container $source --capture-file-metadata
+
+# After content restore succeeds, use its runId and the exact point it restored.
+& $app restore-file-metadata --container $source --checkpoint $checkpoint --target-container $target --restore-run $runId
+
+# Apply only after reviewing the preview.
+& $app restore-file-metadata --container $source --checkpoint $checkpoint --target-container $target --restore-run $runId --apply
+```
+
+For content restored from a monthly seal, use the same `--month` selector
+for this command. `--restore-run` is the completed **content restore** run ID,
+not the log event ID. The command only considers target item IDs recorded
+as verified in that run; it does not match by name or touch skipped files.
+It checks the target bytes against the checkpoint's SHA-256 before changing
+fields, sends a conditional update using the list item's ETag, and verifies
+the applied values by reading the target back. Preview and apply report
+counts, not field names or values.
+
+The command updates compatible writable plain text, Boolean, number and
+single-choice columns with the same API-facing name. It does not create
+columns, clear fields from null or missing values, alter target-only fields,
+or replay the original authors and system times. Hidden, append-only,
+read-only, and unsupported values (including lookup, people, and other
+complex fields) remain audit-only. Do not expect ACLs, versions or labels
+to be restored by this command.
+
+Use a quiescent target. Applies are not transactional across files; if
+interrupted, inspect the target and preview again. Before relying on it,
+test [SPE metadata reads and writes](https://learn.microsoft.com/en-us/sharepoint/dev/embedded/build/container-metadata)
+with your app in the selected cloud, including that the SPE fields endpoint
+returns HTTP 412 for a stale `If-Match` ETag. Offline tests mock this behavior;
+they do not certify live Graph compatibility in Azure China or Global.
 
 ## Manual backup and restore
 
@@ -401,7 +462,8 @@ from restore audits and optional Log Analytics diagnostic settings.
 Storage public access and shared-key authorization are disabled. The account
 has versioning and 30-day Blob/container soft delete. State holds cursors,
 catalogs and restore audit records; archive holds manifests, SHA-256 objects,
-access reports and monthly records. Treat both as sensitive.
+access reports, container properties, file metadata reports and monthly
+records. Treat both as sensitive.
 
 The archive's time-based immutability policy is created **unlocked**. Verify
 retention and privileged operations in a test deployment before an authorized

@@ -9,6 +9,7 @@ param(
     [string] $Schedule,
     [switch] $CaptureAccess,
     [switch] $CaptureContainerProperties,
+    [switch] $CaptureFileMetadata,
     [switch] $SealPreviousUtcMonth
 )
 
@@ -46,6 +47,7 @@ foreach ($id in $ContainerId) {
     if ($Schedule -ne 'Hourly') { $backupArgs += '--daily' }
     if ($CaptureAccess) { $backupArgs += '--capture-access' }
     if ($CaptureContainerProperties) { $backupArgs += '--capture-container-properties' }
+    if ($CaptureFileMetadata) { $backupArgs += '--capture-file-metadata' }
 
     $json = & $app @backupArgs
     if ($LASTEXITCODE -ne 0) { throw "SPE backup failed (exit $LASTEXITCODE)." }

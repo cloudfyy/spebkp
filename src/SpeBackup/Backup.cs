@@ -8,7 +8,8 @@ internal sealed class BackupEngine(
     Archive archive, ISourceDrive source, ScratchDisk scratch, TextWriter diagnostics, TransferLimits? limits = null)
 {
     public async Task<Checkpoint> RunAsync(
-        bool full, bool daily, bool captureAccess, CancellationToken ct, bool captureContainerProperties = false)
+        bool full, bool daily, bool captureAccess, CancellationToken ct, bool captureContainerProperties = false,
+        bool captureFileMetadata = false)
     {
         var head = await archive.ReadHeadAsync(ct);
         var previous = head is not null && !full ? await archive.ReadLatestAsync(head, ct) : null;
@@ -70,7 +71,12 @@ internal sealed class BackupEngine(
         var changes = materialized ? after.Values : Changes(before, after);
         (AccessAudit? access, ContainerProperties? properties) = captureAccess || captureContainerProperties
             ? await source.CaptureContainerAsync(captureAccess, captureContainerProperties, ct) : (null, null);
-        return await archive.CommitAsync(head, delta.RootId, delta.Cursor, capturedAt, materialized, after.Count, changes, access, ct, properties);
+        var metadata = captureFileMetadata
+            ? await source.CaptureFileMetadataAsync(after.Values.Where(item => item.Kind == ItemKind.File).ToArray(), transfers.Concurrency, ct)
+            : null;
+        metadata?.ValidateCoverage(after);
+        return await archive.CommitAsync(head, delta.RootId, delta.Cursor, capturedAt, materialized, after.Count, changes, access, ct,
+            properties, metadata);
     }
 
     private static Dictionary<string, Entry> ApplyDelta(Dictionary<string, Entry> before, Delta delta)

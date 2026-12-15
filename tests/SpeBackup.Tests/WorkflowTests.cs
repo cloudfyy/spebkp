@@ -101,6 +101,79 @@ public sealed class WorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task File_metadata_refreshes_unchanged_files_and_is_retained_in_the_sealed_checkpoint()
+    {
+        const string container = "b!source";
+        var storage = new MemoryObjects();
+        var archive = new Archive(storage, Format.ScopeKey(container));
+        var columns = new Dictionary<string, JsonElement>
+        {
+            ["Title"] = JsonSerializer.SerializeToElement(new { name = "Title", text = new { maxLength = 255 } })
+        };
+        var title = "Before";
+        var source = new FakeSource
+        {
+            FileMetadataCapture = files => new(container, columns, files.ToDictionary(file => file.Id, _ =>
+                new FileMetadata(null, null, null, null, new() { ["Title"] = JsonSerializer.SerializeToElement(title) }, [])))
+        };
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
+        source.Set("cursor-1", Folder("folder", "root", "Group"), File("live", "folder", "Live", "a"),
+            File("drop", "folder", "Drop", "b"));
+        await backup.RunAsync(false, false, false, default, captureFileMetadata: true);
+
+        title = "After";
+        source.Set("cursor-2", new Entry("drop", ItemKind.Deleted));
+        var point = await backup.RunAsync(false, false, false, default, captureFileMetadata: true);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        Assert.False(point.Full);
+        Assert.Equal(2, source.Copies);
+        Assert.True((await archive.VerifyAsync(snapshot, default)).FileMetadataVerified);
+        var report = await archive.ReadFileMetadataAsync(snapshot, default);
+        Assert.Equal("live", Assert.Single(report.Files).Key);
+        Assert.Equal("After", report.Files["live"].Fields["Title"].GetString());
+
+        source.Set("cursor-3");
+        var uncaptured = await backup.RunAsync(false, false, false, default);
+        var latest = await archive.ReadSnapshotAsync(new Selection("latest", null, null), default);
+        Assert.Equal(uncaptured.Id, latest.Point.Id);
+        Assert.False((await archive.VerifyAsync(latest, default)).FileMetadataVerified);
+        var missing = await Assert.ThrowsAsync<ToolException>(() => archive.ReadFileMetadataAsync(latest, default));
+        Assert.Contains("no file metadata", missing.Message);
+        var listing = JsonSerializer.SerializeToElement(await archive.ListAsync(default), Format.Json);
+        Assert.True(listing.GetProperty("checkpoints")[1].GetProperty("hasFileMetadata").GetBoolean());
+        Assert.False(listing.GetProperty("checkpoints")[2].GetProperty("hasFileMetadata").GetBoolean());
+
+        var monthly = await archive.SealAsync(snapshot, default);
+        storage.DropState();
+        var recovered = await archive.ReadSnapshotAsync(new Selection(null, monthly.Point.CapturedAt.ToString("yyyy-MM"), null), default);
+        var retained = await archive.ReadFileMetadataAsync(recovered, default);
+        Assert.Equal("After", retained.Files["live"].Fields["Title"].GetString());
+
+        var key = Assert.Single(storage.Keys(Area.Archive, "file-metadata/"), key => key.EndsWith($"/{point.Id}.json", StringComparison.Ordinal));
+        storage.Replace(Area.Archive, key, "{}"u8.ToArray());
+        var corrupt = await Assert.ThrowsAsync<ToolException>(() => archive.VerifyAsync(recovered, default));
+        Assert.Contains("SHA-256", corrupt.Message);
+    }
+
+    [Fact]
+    public async Task Incomplete_file_metadata_does_not_advance_the_committed_cursor()
+    {
+        const string container = "b!source";
+        var archive = new Archive(new MemoryObjects(), Format.ScopeKey(container));
+        var source = new FakeSource { FileMetadataCapture = _ => new(container, [], []) };
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
+        source.Set("previous", File("one", "root", "One", "a"));
+        var point = await backup.RunAsync(false, false, false, default);
+
+        source.Set("next");
+        var error = await Assert.ThrowsAsync<ToolException>(() => backup.RunAsync(false, false, false, default, captureFileMetadata: true));
+        Assert.Contains("does not match the checkpoint files", error.Message);
+        var head = Assert.IsType<Head>(await archive.ReadHeadAsync(default));
+        Assert.Equal("previous", head.Catalog.Cursor);
+        Assert.Equal(point.Id, Assert.Single(head.Catalog.Points).Id);
+    }
+
+    [Fact]
     public async Task An_uncommitted_manifest_is_not_selected_after_catalog_conflict()
     {
         var storage = new MemoryObjects();
@@ -145,9 +218,17 @@ public sealed class WorkflowTests : IDisposable
         Assert.Equal(1, applied.FilesRenamed);
         Assert.Equal(1, applied.FilesVerified);
         Assert.Equal("original", target.Files[(targetDir.Id, "Note.txt")]);
-        Assert.Contains(target.Files, file => file.Key.Name.StartsWith("Note (restored ", StringComparison.Ordinal) && file.Value == "b");
+        var renamed = Assert.Single(target.Files, file => file.Key.Name.StartsWith("Note (restored ", StringComparison.Ordinal));
+        Assert.Equal("b", renamed.Value);
         Assert.DoesNotContain(target.Files.Keys, key => key.Name == "Other.txt");
         Assert.Equal(2, storage.Keys(Area.State, "restore-audit/").Count());
+
+        var audit = await archive.ReadRestoreCompletionAsync(Assert.IsType<string>(applied.RunId), default);
+        Assert.Equal(applied, audit.Summary);
+        Assert.Equal("b!test", audit.TargetContainer);
+        var mapping = Assert.Single(audit.Verified);
+        Assert.Equal("file", mapping.SourceItemId);
+        Assert.Equal((await target.FindAsync(renamed.Key.Parent, renamed.Key.Name, default))?.Id, mapping.TargetItemId);
     }
 
     [Fact]
@@ -447,6 +528,7 @@ public sealed class WorkflowTests : IDisposable
         public int Copies => copies;
         public bool ExpireCursor { get; set; }
         public ContainerProperties? ContainerMetadata { get; init; }
+        public Func<IReadOnlyCollection<Entry>, FileMetadataReport>? FileMetadataCapture { get; init; }
         public byte[]? LargeBytes { get; init; }
         public long? InterruptAt { get; set; }
         public List<long> Ranges { get; } = [];
@@ -489,6 +571,9 @@ public sealed class WorkflowTests : IDisposable
             Task.FromResult<(AccessAudit?, ContainerProperties?)>((
                 captureAccess ? new AccessAudit(JsonSerializer.SerializeToElement(new { displayName = "Synthetic" }), []) : null,
                 captureProperties ? ContainerMetadata ?? throw new InvalidOperationException("No synthetic container properties.") : null));
+
+        public Task<FileMetadataReport> CaptureFileMetadataAsync(IReadOnlyCollection<Entry> files, int concurrency, CancellationToken ct) =>
+            Task.FromResult((FileMetadataCapture ?? throw new InvalidOperationException("Unexpected file metadata capture."))(files));
     }
 
     private sealed class FakeTarget : ITargetDrive

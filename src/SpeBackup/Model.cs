@@ -30,6 +30,7 @@ internal interface ISourceDrive
     Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct);
     Task<(AccessAudit? Access, ContainerProperties? Properties)> CaptureContainerAsync(
         bool captureAccess, bool captureProperties, CancellationToken ct);
+    Task<FileMetadataReport> CaptureFileMetadataAsync(IReadOnlyCollection<Entry> files, int concurrency, CancellationToken ct);
 }
 
 internal sealed record AccessAudit(JsonElement Container, IReadOnlyList<JsonElement> Permissions);
