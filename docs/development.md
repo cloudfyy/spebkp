@@ -1,0 +1,72 @@
+# Development guide
+
+The .NET 10 CLI backs up SharePoint Embedded (SPE) to Azure Blob Storage.
+It supports Azure China (the default) and Azure Global. The CLI does not
+provision Azure or SPE resources. See the [README](../README.md) for build
+and deployment commands and [configuration](./configuration.md) for
+operator setup.
+
+## Code and infrastructure
+
+| Area | Entry points |
+|---|---|
+| CLI and configuration | [Program.cs](../src/SpeBackup/Program.cs), [AzureServices.cs](../src/SpeBackup/AzureServices.cs) |
+| SPE and backup workflow | [GraphDrive.cs](../src/SpeBackup/GraphDrive.cs), [Backup.cs](../src/SpeBackup/Backup.cs), [Archive.cs](../src/SpeBackup/Archive.cs) |
+| Restore and logs | [Restore.cs](../src/SpeBackup/Restore.cs), [OperationLog.cs](../src/SpeBackup/OperationLog.cs) |
+| Azure infrastructure | [main.bicep](../infra/main.bicep), [resource modules](../infra/modules), [schedules.bicep](../infra/schedules.bicep) |
+| Hybrid Worker | [PowerShell Runbook launcher](../infra/runbooks/hybrid-launcher.ps1), [worker dispatch](../scripts/Invoke-SpeHybridWorker.ps1), [backup schedule script](../scripts/Invoke-SpeBackup.ps1) |
+
+### Backup and restore invariants
+
+- The SPE container ID is used as the Graph drive ID. The first run uses full
+  `driveItem` delta enumeration. Subsequent runs follow the committed cursor;
+  an expired cursor triggers a new full baseline. Checkpoints reflect file
+  moves, renames, and deletions.
+- File bytes are addressed by SHA-256 and stored with create-only writes.
+  The JSONL manifest is written before the catalog and cursor are advanced
+  together using an Azure Blob ETag. Failed or concurrent runs do not make
+  incomplete manifests selectable. A daily run writes a complete manifest
+  without retransferring unchanged files.
+- Hourly and daily restore points resolve from the last full manifest plus
+  committed changes. Independently readable monthly manifests do not require
+  the catalog. Verification checks manifest and file integrity.
+- Restore plans against an **existing** SPE destination. It writes no SPE
+  content without `--apply`, skips existing files by default, and verifies
+  uploaded bytes. Applied restores record start and completion audits.
+  [Operational logs](./configuration.md#run-logs) are separate from these audits.
+
+## Run offline tests
+
+Use the .NET 10 SDK and PowerShell 7.5 or later. Run from the repository root:
+
+```powershell
+dotnet restore .\SpeBackup.slnx --locked-mode
+dotnet test .\SpeBackup.slnx -c Release --no-restore -warnaserror
+pwsh -NoProfile -File .\tests\automation\Test-WorkerScripts.ps1
+pwsh -NoProfile -File .\tests\automation\Test-Runbook.ps1
+```
+
+Tests use synthetic data and fake Azure and Graph services. The tests do not
+authenticate to cloud resources. Before production use, validate app
+permissions, delta and transfer endpoints, large-file behavior, and recovery
+times with a test container in the selected cloud.
+
+## Recovery boundaries
+
+Restore points capture observed current file bytes, folder structure, size,
+ETags, and last-modified metadata, not a transactional snapshot of a live
+drive. The tool does not copy native SharePoint version history, item-level
+permissions, sharing links, sensitivity labels, custom columns, or
+system-managed timestamps. It does not create containers or restore their
+settings. Provision and authorize a replacement container before using it.
+
+Sensitivity-labeled files can restrict app-only writes. Large uploads retry
+transient range failures in the current session. After process failure,
+backup resumes from the last committed checkpoint, not a saved page or
+upload session. Scale-test in-memory catalog and manifest materialization
+before setting production RPO or RTO.
+
+Public API references: [SPE file management](https://learn.microsoft.com/en-us/sharepoint/dev/embedded/build/manage-files),
+[national cloud endpoints](https://learn.microsoft.com/en-us/graph/deployments),
+[delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0),
+and [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0).

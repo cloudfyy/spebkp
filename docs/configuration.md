@@ -1,0 +1,272 @@
+# Deployment configuration and operations
+
+Use the [README deployment commands](../README.md#deploy) after preparing
+the settings below. The templates do not create or modify SPE containers,
+Microsoft Entra app registrations, Graph permissions, or secrets.
+
+## Azure parameters
+
+[main.bicep](../infra/main.bicep) deploys to an existing resource group. The
+deployer needs permission to create resources, custom role definitions and
+role assignments. Verify regional availability and estimate charges for the
+VM, managed disks, Azure Bastion Standard and Azure Firewall Standard.
+
+Copy [main.example.bicepparam](../infra/main.example.bicepparam) to
+`infra/main.local.bicepparam`, which is ignored by Git. Set `cloud` to `china`
+for `AzureChinaCloud` or `global` for `AzureCloud`. The CLI context, target
+subscription, and SPE tenant must match. Set `SPE_WORKER_SSH_PUBLIC_KEY` to a
+**public** SSH key in the deployment shell; RSA is supported in both clouds.
+Review `what-if` and apply incrementally. Do not use complete mode or update
+unrelated existing resources with the same deterministic names.
+
+| Parameter | Default or requirement |
+|---|---|
+| `cloud` | `china` (default) or `global`; must match the ARM cloud of the subscription |
+| `location` | Resource group location; choose a region that supports the required resources and SKUs |
+| `vnetAddressPrefix` | Required non-overlapping private IPv4 CIDR of `/24` or larger; four `/26` subnets cover the worker, private endpoints, Bastion, and Firewall |
+| `bastionClientCidr` | Approved public client IP/CIDR for HTTPS to Bastion; replace the documentation-only address |
+| `workerSshPublicKey` | Public SSH key only; the example reads `SPE_WORKER_SSH_PUBLIC_KEY` |
+| `workerAdminUsername` | `speadmin` |
+| `workerVmSize` | `Standard_D2s_v5`; confirm regional availability |
+| `workerScratchSizeGiB` | Data disk (LUN 0), `32` to `32767` GiB; default `128`. Size for the largest temporary file plus retained local logs |
+| `workerExtraHttpsFqdns` | Optional approved HTTPS destinations, such as a package mirror |
+| `automationPrivateLink` | `true` in Global and `false` in China by default. Enable in China only after independently validating service and region support |
+| `automationPowerShellVersion` | `7.6` by default; confirm availability, especially in China. Use `7.4` where supported. `7.2` is retired and not recommended for new deployments |
+| `archiveRetentionDays` | Required archive immutability period in days, measured from each blob's creation |
+| `configureArchivePolicy` | `true` by default; set `false` for incremental redeployment once the existing policy is locked |
+| `storageSku` | `Standard_LRS` by default; used when `enableBlobRaGrs` is `false`. Review residency and recovery requirements before selecting ZRS/GRS/GZRS |
+| `enableBlobRaGrs` | `false` by default; `true` selects `Standard_RAGRS` and creates a secondary read-only Blob private endpoint |
+| `logAnalyticsWorkspaceId` | Optional approved workspace ARM ID for Blob, Key Vault and Automation job status logs; job streams are not exported |
+| `tags` | Optional non-sensitive resource tags |
+
+`workerScratchSizeGiB = 512`, for example, sets a 512 GiB data disk and does
+not change the OS disk. Azure cannot shrink an existing disk in place.
+Pause jobs and follow the [Azure disk expansion procedure](https://learn.microsoft.com/azure/virtual-machines/linux/expand-disks)
+before increasing an existing disk. Grow the Ubuntu partition and filesystem
+as applicable; do not reformat the disk holding scratch files and logs.
+
+## Identity and network
+
+The deployment uses one Ubuntu 22.04 LTS VM as an Azure Automation V2 Hybrid
+Runbook Worker. The VM has no public IP, SSH is available only through Bastion,
+and Azure Firewall limits outbound HTTPS. Blob Storage and both Key Vaults use
+private endpoints. In Global, Automation also uses Private Link by default.
+In China, the worker defaults to authenticated HTTPS through the firewall to
+reach Automation. Use normal service origins; private DNS handles routing.
+
+Use separate, existing Entra applications with administrator-consented
+application permission `FileStorageContainer.Selected`. Authorize each app on
+the SPE container type. Backup needs content read access, restore needs read
+and write access, and `--capture-access` additionally requires permission to
+read container-scoped grants. Put only the respective app credential in
+each private Key Vault, from an authorized client on the private network.
+
+The backup identity can read and conditionally write state and archive
+blobs. The restore identity can read the archive, and read state and write
+its restore audit records. Each identity can read only its assigned vault.
+Both identities are attached to the same VM and available to processes on
+that host; they are not isolated from each other there. Limit VM access and
+Runbook authoring to trusted operators. Do not enable a managed identity on
+the Automation account, which would take precedence over the VM identities
+for Hybrid Worker jobs. Keep local Automation authentication and webhooks
+disabled.
+
+Never commit tenant configuration, credentials, the reference document,
+worker files, logs, manifests, or backups. Do not enable tracing of HTTP
+bodies, authorization headers, or signed URLs.
+
+## Runtime environment
+
+Store runtime settings outside Git. For the Hybrid Worker, start with the
+`workers[].environment` ARM outputs, using the corresponding environment for
+each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
+
+| Variable | Runtime value |
+|---|---|
+| `SPE_CLOUD` | `china` (default) or `global`; match the Azure deployment and SPE tenant |
+| `SPE_BLOB_URL` | HTTPS Blob service origin ending in `.blob.core.chinacloudapi.cn` (China) or `.blob.core.windows.net` (Global) |
+| `SPE_STATE_CONTAINER` / `SPE_ARCHIVE_CONTAINER` | Distinct private Blob containers; the deployment creates `spe-state` and `spe-archive` |
+| `SPE_LOG_CONTAINER` | Separate private Blob container for optional cloud logs (`spe-logs` in Bicep) |
+| `SPE_LOG_DIR` | Existing absolute log directory outside Git; direct CLI runs default to `SpeBackup/logs` under the user's local application data |
+| `SPE_MI_CLIENT_ID` | User-assigned managed identity client ID; omit for system-assigned identity |
+| `SPE_TENANT_ID` | Entra tenant ID for the Graph app |
+| `SPE_VAULT_URL` | HTTPS origin ending in `.vault.azure.cn` (China) or `.vault.azure.net` (Global) |
+| `SPE_BACKUP_CLIENT_ID` / `SPE_BACKUP_SECRET_NAME` | Backup application ID and its Key Vault secret **name** |
+| `SPE_RESTORE_CLIENT_ID` / `SPE_RESTORE_SECRET_NAME` | Restore application ID and its Key Vault secret **name** |
+| `SPE_SCRATCH_DIR` | Existing absolute path to worker-only encrypted scratch storage, outside Git |
+
+The worker script sets its scratch and log directories to
+`/var/lib/spe-backup/scratch` and `/var/lib/spe-backup/logs`. Scratch files are
+opened exclusively with delete-on-close. The data disk must fit the largest
+individual file as well as retained logs.
+
+## Install the worker
+
+1. Confirm the Linux V2 worker is connected in `hybridAutomation.groupName`.
+   PowerShell 7.6 and 7.4 jobs require extension version `1.1.23` or later.
+2. Connect through Bastion. Use the Portal SSH client or open a native tunnel
+   using `bastionName` and `vmId` from the `hybridAutomation` deployment output.
+   Transfer files over the tunnel with an approved SSH/SCP client and verify
+   the host key.
+
+   ```powershell
+   az network bastion tunnel --name $bastionName --resource-group $resourceGroup --target-resource-id $vmId --resource-port 22 --port 50022
+   ```
+3. Install .NET 10 Runtime and PowerShell 7.6 at `/usr/bin/pwsh` from an
+   approved mirror or verified offline packages. For the default Runbook
+   runtime, set `powershell_7_6_path="/usr/bin/pwsh"` in `/etc/environment`.
+   For another Runbook runtime, install its PowerShell version side by side
+   and set `powershell_7_4_path` or `powershell_7_2_path` to its binary. The
+   local script still uses `/usr/bin/pwsh` (7.5 or later). Restart the VM
+   after changing the runtime path. Preserve `flock`, the VM Agent's platform
+   connectivity, and the extension's OS dependencies. Approve only required
+   package and extension HTTPS destinations.
+4. Identify the data disk at LUN 0 (typically `/dev/disk/azure/scsi1/lun0`).
+   Initialize it **only if confirmed empty and new**. Mount it at
+   `/var/lib/spe-backup` by UUID and keep it worker-only. Transfer the
+   [published .NET payload](../README.md#build) and the
+   [installer](../scripts/Install-SpeHybridWorker.sh),
+   [worker script](../scripts/Invoke-SpeHybridWorker.ps1), and
+   [backup script](../scripts/Invoke-SpeBackup.ps1) to the same staging
+   directory on the VM. Name the published subdirectory `spe-backup`.
+5. In that directory, create `worker.local.json` outside Git. Set
+   `backup.environment` and `restore.environment` from the corresponding
+   `workers[].environment` outputs, including `SPE_LOG_CONTAINER`. Add
+   `SPE_TENANT_ID`, the role's `SPE_*_CLIENT_ID`, and its `SPE_*_SECRET_NAME`.
+   Set `backup.containers` to an array of existing source SPE IDs. Optionally
+   set `backup.captureAccess` to `true`. Include secret names, not values.
+6. With no jobs running, run the installer as shown in the
+   [README](../README.md#deploy). It restricts access to
+   `/etc/spe-backup/worker.json` and the scratch and log directories. When
+   upgrading an existing worker, update both roles with `SPE_LOG_CONTAINER`
+   and reinstall the CLI and worker scripts.
+
+## Publish runbooks and schedules
+
+The foundation creates unpopulated Runbooks. The
+[publisher](../scripts/Publish-SpeRunbooks.ps1) submits the
+[PowerShell launcher](../infra/runbooks/hybrid-launcher.ps1) through ARM using
+`hybridAutomation.accountId`, not a public staging URL.
+
+Start `spe-backup-hourly` on Hybrid Worker group `spe-linux` with `Mode=probe`.
+This checks the installation and Blob read path without touching SPE. If
+cloud logging is enabled, verify the run log in the private logs container
+using an authorized reader. Run a backup with `Mode` empty against a test
+container and check the checkpoint before deploying schedules. Use distinct
+UTC start times at least five minutes in the future, and set the monthly
+start on the first day of a month.
+
+Hourly backs up incrementally. Daily builds and verifies a full manifest.
+Monthly seals the last committed checkpoint from the **previous** UTC month.
+Jobs use `runOn: spe-linux` rather than the cloud sandbox. Overlapping jobs
+fail with a lock error; stagger schedules and investigate overlap before
+retrying. Pause schedules in Automation for maintenance. Omitting the
+schedule template on redeployment does not disable existing schedules.
+
+If earlier Python Runbooks were deployed, pause their schedules and drain
+jobs before changing languages. If Azure refuses to update the type, unlink
+the schedules and remove the old Runbook definitions in the approved
+maintenance window. Then deploy, publish and re-link. The publisher does
+not delete or replace non-PowerShell Runbooks.
+
+## Manual backup and restore
+
+The examples assume `$app` is the published DLL and `$source`, `$target`,
+and `$checkpoint` are provided by the operator at runtime.
+
+```powershell
+dotnet $app backup --container $source
+dotnet $app backup --container $source --daily
+dotnet $app list --container $source
+dotnet $app verify --container $source --checkpoint latest
+dotnet $app seal --container $source --checkpoint latest
+```
+
+Use the checkpoint ID returned by `backup` or `list`. `--at` selects the last
+committed point at or before a UTC time. `--month` selects an already sealed
+UTC month in `YYYY-MM` format. Manual `seal` closes the UTC month of its
+selected checkpoint; choose the final checkpoint to retain for that month.
+The [backup schedule script](../scripts/Invoke-SpeBackup.ps1) also supports
+direct use. Its `Monthly` mode seals the current run's checkpoint unless
+`-SealPreviousUtcMonth` is supplied. `-CaptureAccess` saves container settings
+and grants as a private audit object; it never replays grants.
+
+```powershell
+# Preview without writing to SPE.
+dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery'
+
+# Execute only after reviewing the preview.
+dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply
+```
+
+`--path` is relative to the SPE root, uses `/`, and includes the selected item's
+ancestors. Omit it to restore all content. `--into` adds a destination folder
+prefix. The default conflict policy, `skip`, does not certify existing
+skipped files. `rename` writes a new name. `overwrite` updates an existing
+item conditionally; `version` also requires target versioning. For a large
+in-place update, the ETag is checked when opening the upload session, so keep
+the target quiescent for the duration. Restore never deletes destination
+items. With `--apply`, a failure may leave earlier writes in place. Inspect
+the target before retrying an audit with a start record but no completion.
+
+For Automation, install `/etc/spe-backup/restore.json` as root with the same
+group read permissions as `worker.json`. Include `source`, `target`, and
+exactly one of `checkpoint`, `month`, or `at`. Optional fields are `path`,
+`into`, and `conflict`. Keep only the active request on the worker. Start
+`spe-restore` on `spe-linux` with `Mode` empty to preview, then with exactly
+`apply` to proceed after review. Restore is never scheduled.
+
+## Run logs
+
+Each parsed command writes a local Serilog file named
+`YYYY-MM-DD-<runId>.json` (UTC). When cloud logs are configured, it first saves
+the local file, then uploads the same record under `runs/YYYY/MM/DD/` in
+`spe-logs`. The record includes the operation, status, timestamps, and failure
+category when applicable, not console output, SPE IDs, paths, or credentials.
+Preview writes logs but not SPE content.
+
+Both worker identities can create log blobs but cannot read, overwrite,
+or delete them. Authorized operators need separate Blob Data Reader access.
+The CLI warns on stderr if either destination fails, attempts the other, and
+keeps the command's result and exit code. Stdout remains machine-readable
+JSON. Local files are not automatically re-uploaded or pruned. Monitor disk
+space and apply an approved retention policy. These records are separate
+from restore audits and optional Log Analytics diagnostic settings.
+
+## Retention and immutability
+
+Storage public access and shared-key authorization are disabled. The account
+has versioning and 30-day Blob/container soft delete. State holds cursors,
+catalogs and restore audit records; archive holds manifests, SHA-256 objects,
+access reports and monthly records. Treat both as sensitive.
+
+The archive's time-based immutability policy is created **unlocked**. Verify
+retention and privileged operations in a test deployment before an authorized
+operator [locks the policy](https://learn.microsoft.com/azure/storage/blobs/immutable-policy-configure-container-scope).
+Locking cannot be undone. After locking, redeploy incrementally with
+`configureArchivePolicy = false`. The state and log containers are not covered
+by the archive policy.
+
+The CLI only creates archive objects. `seal` verifies content and publishes a
+monthly record; it does not lock or change Azure policy. Protect shared
+content for as long as any retained manifest references it, including content
+written before the monthly seal. Do not configure age-only deletion on the
+content prefix. The CLI does not delete backup objects or prune the catalog.
+Review references in a controlled retention process before removing
+unreferenced objects from incomplete runs.
+
+### Read-access geo-redundancy
+
+`enableBlobRaGrs = true` replicates state, archive, and run logs to the
+Azure-paired secondary region. Confirm regional SKU availability, residency,
+and replication costs. The secondary endpoint is read-only and uses the
+cloud's private Blob DNS zone. The CLI uses the primary endpoint and does not
+automatically fail over. For an existing account, review
+[redundancy conversion restrictions](https://learn.microsoft.com/azure/storage/common/redundancy-migration).
+Disabling the flag on incremental redeployment does not delete a previously
+deployed secondary private endpoint; remove it separately if no longer needed.
+
+References: [China Hybrid Worker](https://docs.azure.cn/en-us/automation/extension-based-hybrid-runbook-worker-install),
+[Automation Private Link](https://learn.microsoft.com/azure/automation/how-to/private-link-security),
+[Bastion tunneling](https://docs.azure.cn/en-us/bastion/native-client), and
+[China private DNS mappings](https://docs.azure.cn/en-us/private-link/private-endpoint-dns).
