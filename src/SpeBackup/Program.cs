@@ -13,7 +13,7 @@ const string usage = """
     verify  --container ID POINT
     seal    --container ID (--checkpoint ID|latest | --at UTC)
     restore --container ID POINT --target-container ID [--path PATH] [--into PATH]
-            [--conflict skip|rename|overwrite|version] [--apply]
+            [--conflict skip|rename|overwrite|version] [--apply [--resume RUN_ID]]
 
     POINT is exactly one of --checkpoint ID|latest, --month YYYY-MM, or --at UTC.
     UTC is an ISO 8601 timestamp ending in Z. PATH is relative to the SPE drive root.
@@ -21,6 +21,7 @@ const string usage = """
     Set SPE_CLOUD to china (default) or global. All service endpoints must match that cloud.
     Set SPE_LOG_DIR to override the local run log directory.
     Set SPE_LOG_CONTAINER to also upload run logs to a separate private Blob container.
+    Set SPE_TRANSFER_CONCURRENCY (1-8) and SPE_TRANSFER_MAX_BYTES to limit active file transfers.
     """;
 
 if (args.Length == 0 || args is ["--help"] or ["-h"])
@@ -63,8 +64,9 @@ try
     {
         case "backup":
             var scratch = AzureServices.GetScratchDisk();
+            var backupLimits = TransferLimits.FromEnvironment(scratch);
             var source = await services.DriveAsync(http, command.Container, "BACKUP", ct);
-            var point = await new BackupEngine(archive, source, scratch, Console.Error)
+            var point = await new BackupEngine(archive, source, scratch, Console.Error, backupLimits)
                 .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct);
             result = new { checkpoint = point.Id, point.CapturedAt, point.Full, point.Items, hasAccessReport = point.AccessHash is not null };
             break;
@@ -88,11 +90,12 @@ try
             break;
         case "restore":
             var targetId = command.Target ?? throw new ToolException("Restore needs --target-container.");
-            var restorePoint = await archive.ReadSnapshotAsync(command.Point, ct);
             var disk = command.Apply ? AzureServices.GetScratchDisk() : null;
+            var restoreLimits = disk is null ? null : TransferLimits.FromEnvironment(disk);
+            var restorePoint = await archive.ReadSnapshotAsync(command.Point, ct);
             var target = await services.DriveAsync(http, targetId, "RESTORE", ct);
-            result = await new RestoreEngine(archive, target, disk, Console.Error).RunAsync(
-                restorePoint, targetId, command.Path, command.Into, command.Conflict, command.Apply, ct);
+            result = await new RestoreEngine(archive, target, disk, Console.Error, restoreLimits)
+                .RunAsync(restorePoint, targetId, command.Path, command.Into, command.Conflict, command.Apply, ct, command.ResumeId);
             break;
         default:
             throw new ToolException("Unknown command. Run with --help for usage.");
@@ -159,7 +162,7 @@ int ReportFailure(FailureCategory category, string message, int exitCode = 1, in
 
 internal sealed record Command(
     string Name, string Container, string? Target, Selection Point, bool Full, bool Daily,
-    bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply)
+    bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId)
 {
     public static Command Parse(string[] args)
     {
@@ -169,7 +172,7 @@ internal sealed record Command(
             "list" => (new[] { "--container" }, Array.Empty<string>()),
             "verify" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
-            "restore" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--path", "--into", "--conflict" },
+            "restore" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--path", "--into", "--conflict", "--resume" },
                 new[] { "--apply" }),
             _ => throw new ToolException("Unknown command. Run with --help for usage.")
         };
@@ -225,8 +228,12 @@ internal sealed record Command(
         Format.SplitPath(into);
         if (options.ContainsKey("--full") && options.ContainsKey("--daily"))
             throw new ToolException("Choose --full or --daily, not both.");
+        var apply = options.ContainsKey("--apply");
+        var resume = options.GetValueOrDefault("--resume");
+        if (resume is not null && (!apply || !Format.IsCheckpoint(resume)))
+            throw new ToolException("--resume requires --apply and the restore run ID.");
         return new Command(args[0], container, target, new Selection(checkpoint, month, instant),
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
-            path, into, mode, options.ContainsKey("--apply"));
+            path, into, mode, apply, resume);
     }
 }

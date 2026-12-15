@@ -94,6 +94,8 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 | `SPE_BACKUP_CLIENT_ID` / `SPE_BACKUP_SECRET_NAME` | Backup application ID and its Key Vault secret **name** |
 | `SPE_RESTORE_CLIENT_ID` / `SPE_RESTORE_SECRET_NAME` | Restore application ID and its Key Vault secret **name** |
 | `SPE_SCRATCH_DIR` | Existing absolute path to worker-only encrypted scratch storage, outside Git |
+| `SPE_TRANSFER_CONCURRENCY` | Maximum files transferred concurrently (`1` to `8`, default `1`); can be set for each role in the worker's `environment` object |
+| `SPE_TRANSFER_MAX_BYTES` | Optional maximum sum of active file sizes in bytes, capped at the scratch volume capacity; defaults to that capacity |
 
 Set the optional top-level `dataDiskDirectory` in `worker.local.json` to the
 mounted data disk path. For example, add `"dataDiskDirectory": "/mnt/spe-data"`
@@ -203,6 +205,9 @@ dotnet $app restore --container $source --checkpoint $checkpoint --target-contai
 
 # Execute only after reviewing the preview.
 dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply
+
+# Resume an interrupted applied restore on the same worker disk.
+dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply --resume $runId
 ```
 
 `--path` is relative to the SPE root, uses `/`, and includes the selected item's
@@ -212,13 +217,18 @@ skipped files. `rename` writes a new name. `overwrite` updates an existing
 item conditionally; `version` also requires target versioning. For a large
 in-place update, the ETag is checked when opening the upload session, so keep
 the target quiescent for the duration. Restore never deletes destination
-items. With `--apply`, a failure may leave earlier writes in place. Inspect
-the target before retrying an audit with a start record but no completion.
+items. With `--apply`, a failure may leave earlier writes in place. Use the
+restore run ID and checkpoint reported on stderr to resume, not the Serilog
+event ID. Resume with the same resolved checkpoint, target, `--path`,
+`--into`, and conflict policy. If `latest` advanced, select the original
+checkpoint ID; continue using `--month` for a monthly archive.
 
 For Automation, install `/etc/spe-backup/restore.json` as root with the same
 group read permissions as `worker.json`. Include `source`, `target`, and
 exactly one of `checkpoint`, `month`, or `at`. Optional fields are `path`,
-`into`, and `conflict`. Keep only the active request on the worker. Start
+`into`, and `conflict`. To resume, add `resumeRunId` and start with
+`Mode=apply`; remove it before previewing a new job. Keep only the active
+request on the worker. Start
 `spe-restore` on `spe-linux` with `Mode` empty to preview, then with exactly
 `apply` to proceed after review. Restore is never scheduled.
 
@@ -237,9 +247,45 @@ partial bytes and markers. Failed runs can retain partial files; allow disk
 space for them and clean up abandoned transfers only while workers are idle.
 Changing the mount without moving the scratch files starts new downloads.
 
-Backup catalog commits still happen only after a successful batch. Restore
-still verifies complete file hashes before upload and defaults to preview;
-this feature does not resume a restore job or a Graph upload session.
+## Resume an applied restore
+
+The worker journals the planned names, target IDs and per-file progress under
+`scratch/restore-jobs/<runId>` on the data disk. It stops if the original
+request does not match or a previously written target cannot be verified.
+Unchanged, verified files are not uploaded again. For a write with an unknown
+outcome, the tool checks the original planned destination and verifies its
+SHA-256 before accepting it as complete. Keep the target quiescent; do not
+start a new restore job to retry interrupted writes.
+
+An unexpired Graph upload session resumes at the server-reported offset.
+If it expires before sending any final chunk, the tool can start a new
+session after checking the destination. If a final write may have happened
+and cannot be verified, it stops for operator review rather than risking a
+duplicate file or version. Restore still verifies the full archive file
+before upload, and starts in preview mode without `--apply`.
+
+The journal may contain source metadata and short-lived, preauthenticated
+session URLs. Keep it worker-only, encrypted at rest, and outside Git,
+logs, and shared storage. Verified files no longer need their session URLs.
+After auditing a finished or abandoned run, clean up its journal only while
+jobs are idle. Losing the local journal prevents resuming that restore run.
+
+## Parallel transfers
+
+The concurrency limit is per CLI invocation, which processes one container
+at a time. Backup publishes the catalog only after all transfers succeed.
+Restore prepares parent folders before transferring files. Each file's ranges
+remain sequential, and two restores of the same archive object within a job
+do not use its scratch file simultaneously.
+
+For example, set `SPE_TRANSFER_CONCURRENCY=3` and
+`SPE_TRANSFER_MAX_BYTES=10737418240` for at most three active files totaling
+at most 10 GiB. Increase the byte budget to fit the largest file; the tool
+rejects an oversized file. The budget limits this run's active file sizes,
+not existing partial downloads, logs, or another process's disk usage.
+Monitor actual free space. Parallel Graph requests back off together on
+throttled retries; start with low concurrency and increase it only after
+measuring the worker and tenant.
 
 ## Run logs
 

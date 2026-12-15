@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -18,6 +19,29 @@ internal sealed record RangeSource(
         await body.ReadExactlyAsync(buffer, ct);
         if (await body.ReadAsync(new byte[1], ct) != 0)
             throw new ToolException("The download returned more bytes than requested.");
+    }
+
+    public static async Task CopyWholeBodyAsync(Stream body, Stream destination, long length, CancellationToken ct)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            var remaining = length;
+            while (remaining > 0)
+            {
+                var read = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), ct);
+                if (read == 0)
+                    throw new ToolException("The download ended before the expected file size.");
+                await destination.WriteAsync(buffer.AsMemory(0, read), ct);
+                remaining -= read;
+            }
+            if (await body.ReadAsync(buffer.AsMemory(0, 1), ct) != 0)
+                throw new ToolException("The download was larger than the expected file size.");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 }
 
@@ -52,6 +76,29 @@ internal sealed class ScratchDisk(string directory)
 {
     internal const int RangeSize = 8 * 1024 * 1024;
     private sealed record Progress(string Version, long Length, long CompletedBytes);
+
+    public long Capacity => new DriveInfo(OperatingSystem.IsWindows()
+        ? Path.GetPathRoot(directory) ?? throw new ToolException("The scratch disk has no volume root.")
+        : directory).TotalSize;
+
+    public string PrepareWorkspace(string relativePath, bool mustExist = false)
+    {
+        var path = AzureServices.ProtectedDirectory(Path.Combine(directory, relativePath), "SPE_SCRATCH_DIR");
+        if (mustExist)
+        {
+            if (!Directory.Exists(path))
+                throw new ToolException("The restore journal was not found on this scratch disk.");
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+        }
+        else
+        {
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        return path;
+    }
 
     public async Task<LocalDownload> DownloadAsync(
         long length, Func<Stream, CancellationToken, Task> copyWhole,
@@ -90,12 +137,7 @@ internal sealed class ScratchDisk(string directory)
 
     private async Task<LocalDownload> ResumeAsync(RangeSource source, TextWriter diagnostics, CancellationToken ct)
     {
-        var downloads = AzureServices.ProtectedDirectory(Path.Combine(directory, "downloads"), "SPE_SCRATCH_DIR");
-        if (OperatingSystem.IsWindows())
-            Directory.CreateDirectory(downloads);
-        else
-            Directory.CreateDirectory(downloads, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-
+        var downloads = PrepareWorkspace("downloads");
         var key = Path.Combine(downloads, Format.ScopeKey(source.Key));
         var contentPath = $"{key}.part";
         var progressPath = $"{key}.json";
@@ -107,13 +149,13 @@ internal sealed class ScratchDisk(string directory)
         {
             content = Open(contentPath, FileMode.OpenOrCreate);
             var version = Format.ScopeKey(source.Version);
-            var progress = await LoadAsync(progressPath, ct);
+            var progress = await ReadJsonAsync<Progress>(progressPath, ct);
             if (progress is null || progress.Version != version || progress.Length != source.Length)
             {
                 if (progress is not null)
                     await diagnostics.WriteLineAsync("The download source version changed. Restarting that file.");
                 progress = new Progress(version, source.Length, 0);
-                await SaveAsync(progressPath, progress, ct);
+                await WriteJsonAsync(progressPath, progress, ct);
             }
             var offset = progress.CompletedBytes;
             if (offset < 0 || offset > source.Length || (offset < source.Length && offset % RangeSize != 0) || content.Length < offset)
@@ -133,7 +175,7 @@ internal sealed class ScratchDisk(string directory)
                     // The marker must never be ahead of bytes flushed to disk.
                     content.Flush(flushToDisk: true);
                     offset += range.Length;
-                    await SaveAsync(progressPath, progress with { CompletedBytes = offset }, ct);
+                    await WriteJsonAsync(progressPath, progress with { CompletedBytes = offset }, ct);
                 }
             }
             if (source.CheckVersionAsync is { } check)
@@ -169,13 +211,13 @@ internal sealed class ScratchDisk(string directory)
         }
     }
 
-    private static async Task<Progress?> LoadAsync(string path, CancellationToken ct)
+    internal static async Task<T?> ReadJsonAsync<T>(string path, CancellationToken ct) where T : class
     {
         try
         {
             await using var file = Open(path, FileMode.Open);
-            return await JsonSerializer.DeserializeAsync<Progress>(file, Format.Json, ct)
-                ?? throw new ToolException("A local download checkpoint is empty.");
+            return await JsonSerializer.DeserializeAsync<T>(file, Format.Json, ct)
+                ?? throw new ToolException("A local transfer record is empty.");
         }
         catch (FileNotFoundException)
         {
@@ -183,18 +225,18 @@ internal sealed class ScratchDisk(string directory)
         }
     }
 
-    private static async Task SaveAsync(string path, Progress progress, CancellationToken ct)
+    internal static async Task WriteJsonAsync<T>(string path, T value, CancellationToken ct)
     {
         var pending = $"{path}.pending";
         await using (var file = Open(pending, FileMode.Create))
         {
-            await JsonSerializer.SerializeAsync(file, progress, Format.Json, ct);
+            await JsonSerializer.SerializeAsync(file, value, Format.Json, ct);
             file.Flush(flushToDisk: true);
         }
         File.Move(pending, path, overwrite: true);
     }
 
-    private static FileStream Open(string path, FileMode mode, FileOptions options = FileOptions.None)
+    internal static FileStream Open(string path, FileMode mode, FileOptions options = FileOptions.None)
     {
         var settings = new FileStreamOptions
         {

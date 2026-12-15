@@ -35,13 +35,23 @@ internal sealed record AccessAudit(JsonElement Container, IReadOnlyList<JsonElem
 
 internal sealed record TargetItem(string Id, ItemKind Kind, long Size, string? ETag);
 
+internal sealed class UploadSessionState(string url, bool commitAttempted = false)
+{
+    public string Url { get; } = url;
+    public bool CommitAttempted { get; } = commitAttempted;
+}
+
+internal sealed record UploadResume(UploadSessionState? Session, Func<UploadSessionState, CancellationToken, Task> SaveAsync);
+internal sealed class UploadSessionExpiredException : Exception;
+
 internal interface ITargetDrive
 {
     Task<string> RootIdAsync(CancellationToken ct);
     Task<bool> IsVersioningEnabledAsync(CancellationToken ct);
     Task<TargetItem?> FindAsync(string parentId, string name, CancellationToken ct);
     Task<TargetItem> CreateFolderAsync(string parentId, string name, CancellationToken ct);
-    Task<TargetItem> WriteFileAsync(string parentId, string name, TargetItem? existing, Stream content, CancellationToken ct);
+    Task<TargetItem> WriteFileAsync(string parentId, string name, TargetItem? existing, Stream content, CancellationToken ct,
+        UploadResume? resume = null);
     Task<string> HashFileAsync(string itemId, CancellationToken ct);
 }
 

@@ -29,10 +29,12 @@ if ($null -eq $settings -or $null -eq $settings.environment) { throw "Missing $r
 $prefix = "SPE_$($role.ToUpperInvariant())"
 $keys = @('SPE_CLOUD', 'SPE_TENANT_ID', 'SPE_BLOB_URL', 'SPE_STATE_CONTAINER',
     'SPE_ARCHIVE_CONTAINER', 'SPE_MI_CLIENT_ID', 'SPE_VAULT_URL', "${prefix}_CLIENT_ID", "${prefix}_SECRET_NAME")
-if ($settings.environment.Contains('SPE_LOG_CONTAINER')) {
-    $keys += 'SPE_LOG_CONTAINER'
-} else {
-    $env:SPE_LOG_CONTAINER = $null
+foreach ($key in @('SPE_LOG_CONTAINER', 'SPE_TRANSFER_CONCURRENCY', 'SPE_TRANSFER_MAX_BYTES')) {
+    if ($settings.environment.Contains($key)) {
+        $keys += $key
+    } elseif (Test-Path -LiteralPath "Env:$key") {
+        Remove-Item -LiteralPath "Env:$key"
+    }
 }
 foreach ($key in $keys) {
     $value = $settings.environment[$key]
@@ -54,7 +56,17 @@ if ($Operation -eq 'Restore') {
     foreach ($option in @('path', 'into', 'conflict')) {
         if ($request.Contains($option)) { $cliArgs += "--$option", $request[$option] }
     }
-    if ($Apply) { $cliArgs += '--apply' }
+    if ($Apply) {
+        $cliArgs += '--apply'
+        if ($request.Contains('resumeRunId')) {
+            if ($request.resumeRunId -isnot [string] -or $request.resumeRunId -cnotmatch '^[0-9a-f]{32}$') {
+                throw 'resumeRunId must be the ID of an existing restore run.'
+            }
+            $cliArgs += '--resume', $request.resumeRunId
+        }
+    } elseif ($request.Contains('resumeRunId')) {
+        throw 'A restore request containing resumeRunId requires Apply.'
+    }
     & dotnet @cliArgs
     if ($LASTEXITCODE -ne 0) { throw "SPE restore failed (exit $LASTEXITCODE)." }
     return

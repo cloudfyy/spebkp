@@ -166,7 +166,7 @@ internal sealed class Archive(IObjectStore blobs, string scope)
             await using var blob = await MustOpenAsync(Area.Archive, key, token);
             if (blob.Length != item.Size)
                 throw new ToolException("Backup content has the wrong length.");
-            await blob.Content.CopyToAsync(destination, token);
+            await RangeSource.CopyWholeBodyAsync(blob.Content, destination, item.Size, token);
         }, token => blobs.OpenRangesAsync(Area.Archive, key, token), diagnostics, ct);
         var ready = false;
         try

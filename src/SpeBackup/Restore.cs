@@ -9,75 +9,216 @@ internal sealed record RestoreSummary(
     string Checkpoint, bool Applied, string? RunId, int FoldersCreated, int FoldersReused,
     int FilesCreated, int FilesRenamed, int FilesReplaced, int FilesSkipped, int FilesVerified);
 
-internal sealed class RestoreEngine(Archive archive, ITargetDrive target, ScratchDisk? scratch, TextWriter diagnostics)
+internal sealed class RestoreEngine(
+    Archive archive, ITargetDrive target, ScratchDisk? scratch, TextWriter diagnostics, TransferLimits? limits = null)
 {
     public async Task<RestoreSummary> RunAsync(
-        Snapshot snapshot, string targetContainer, string? path, string? into, ConflictMode mode, bool apply, CancellationToken ct)
+        Snapshot snapshot, string targetContainer, string? path, string? into, ConflictMode mode, bool apply, CancellationToken ct,
+        string? resumeId = null)
     {
         var rootId = await target.RootIdAsync(ct);
-        var steps = await PlanAsync(snapshot, rootId, path, into, mode, ct);
-        var planned = Summarize(snapshot.Point.Id, steps, applied: false, runId: null, verified: 0);
         if (!apply)
-            return planned;
+        {
+            if (resumeId is not null)
+                throw new ToolException("Resuming a restore requires --apply.");
+            var preview = await PlanAsync(snapshot, rootId, path, into, mode, ct);
+            return Summarize(snapshot.Point.Id, preview, applied: false, runId: null, verified: 0);
+        }
         if (scratch is null)
             throw new ToolException("Applied restores require a protected scratch directory.");
 
-        var runId = Format.NewId();
-        if (!await archive.WriteRestoreAuditAsync($"{runId}-started", new
+        var runId = resumeId ?? Format.NewId();
+        var request = new RestoreRequest(snapshot.Point.Id, snapshot.Point.ManifestHash, targetContainer, rootId, path, into, mode);
+        var steps = resumeId is null ? await PlanAsync(snapshot, rootId, path, into, mode, ct) : null;
+        var resumed = steps is null;
+        await using var job = new RestoreJournal(scratch, runId, resumed);
+        if (steps is null)
+        {
+            steps = await job.ReadPlanAsync(request, ct);
+            if (mode == ConflictMode.Version && steps.Any(step => step.Action == RestoreAction.ReplaceFile) &&
+                !await target.IsVersioningEnabledAsync(ct))
+                throw new ToolException("The target container no longer reports enabled versioning.");
+        }
+        else
+        {
+            await job.SavePlanAsync(request, steps, ct);
+        }
+        var transfers = limits ?? TransferLimits.Serial;
+        var files = new List<(int Index, RestoreStep Step, Entry File)>();
+        for (var index = 0; index < steps.Count; index++)
+        {
+            var step = steps[index];
+            if (step.Action is RestoreAction.CreateFile or RestoreAction.RenameFile or RestoreAction.ReplaceFile)
+            {
+                var file = step.File ?? throw new ToolException("Missing file in restore plan.");
+                transfers.CheckFileSize(file.Size);
+                files.Add((index, step, file));
+            }
+        }
+
+        var started = await archive.WriteRestoreAuditAsync($"{runId}-started", new
             {
                 targetContainer,
                 startedAt = DateTimeOffset.UtcNow,
                 mode,
-                plan = planned
-            }, ct))
+                plan = Summarize(snapshot.Point.Id, steps, applied: false, runId: null, verified: 0)
+            }, ct);
+        if (!started && !resumed)
             throw new ToolException("Could not start the restore audit; nothing was written to SPE.");
-        await diagnostics.WriteLineAsync($"Restore run {runId} started. An incomplete run may have written some items.");
+        await diagnostics.WriteLineAsync($"Restore run {runId} uses checkpoint {snapshot.Point.Id}. Resume interrupted writes with --apply --resume {runId}.");
         var folderIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [""] = rootId };
-        var verified = new List<(string Source, string Target)>();
-        foreach (var step in steps)
+        for (var index = 0; index < steps.Count; index++)
         {
             ct.ThrowIfCancellationRequested();
-            var parentId = folderIds[step.ParentPath];
-            switch (step.Action)
-            {
-                case RestoreAction.KeepFolder:
-                    folderIds.Add(step.Path, step.Current?.Id ?? throw new ToolException("Missing target folder in restore plan."));
-                    break;
-                case RestoreAction.CreateFolder:
-                    var folder = await target.CreateFolderAsync(parentId, step.Name, ct);
-                    folderIds.Add(step.Path, folder.Id);
-                    break;
-                case RestoreAction.SkipFile:
-                    break;
-                case RestoreAction.CreateFile:
-                case RestoreAction.RenameFile:
-                case RestoreAction.ReplaceFile:
-                    var entry = step.File ?? throw new ToolException("Missing file in restore plan.");
-                    await using (var download = await archive.DownloadVerifiedAsync(entry, scratch, diagnostics, ct))
-                    {
-                        var current = step.Action == RestoreAction.ReplaceFile
-                            ? step.Current ?? throw new ToolException("Missing target file in conditional restore plan.")
-                            : null;
-                        var written = await target.WriteFileAsync(parentId, step.Name, current, download.Content, ct);
-                        if (written.Kind != ItemKind.File || written.Size != entry.Size ||
-                            await target.HashFileAsync(written.Id, ct) != entry.Sha256)
-                            throw new ToolException("A written target file failed verification. Inspect the incomplete restore run.");
-                        verified.Add((entry.Id, written.Id));
-                        download.RemoveOnClose();
-                    }
-                    break;
-            }
+            var step = steps[index];
+            if (step.Action is RestoreAction.KeepFolder or RestoreAction.CreateFolder)
+                folderIds.Add(step.Path, await RestoreFolderAsync(job, index, step, folderIds[step.ParentPath], resumed, ct));
         }
-        var summary = Summarize(snapshot.Point.Id, steps, applied: true, runId, verified.Count);
-        if (!await archive.WriteRestoreAuditAsync($"{runId}-completed", new
+        var verified = new (string Source, string Target)[files.Count];
+        await transfers.RunAsync(Enumerable.Range(0, files.Count), index => files[index].File.Size, index => files[index].File.Sha256
+                ?? throw new ToolException("Snapshot file has no checksum."),
+            async (index, token) =>
+            {
+                var file = files[index];
+                var targetId = await RestoreFileAsync(job, file.Index, file.Step, file.File,
+                    folderIds[file.Step.ParentPath], scratch, token);
+                verified[index] = (file.File.Id, targetId);
+            }, ct);
+        var summary = Summarize(snapshot.Point.Id, steps, applied: true, runId, verified.Length);
+        var completed = await archive.WriteRestoreAuditAsync($"{runId}-completed", new
             {
                 targetContainer,
                 completedAt = DateTimeOffset.UtcNow,
                 summary,
                 verified = verified.Select(pair => new { sourceItemId = pair.Source, targetItemId = pair.Target })
-            }, ct))
+            }, ct);
+        if (!completed && !resumed)
             throw new ToolException("Files were restored, but the completion audit could not be written.");
         return summary;
+    }
+
+    private async Task<string> RestoreFolderAsync(
+        RestoreJournal job, int index, RestoreStep step, string parentId, bool resumed, CancellationToken ct)
+    {
+        if (step.Action == RestoreAction.KeepFolder)
+        {
+            var id = step.Current?.Id ?? throw new ToolException("Missing target folder in restore plan.");
+            if (resumed && (await target.FindAsync(parentId, step.Name, ct) is not { Kind: ItemKind.Folder } current || current.Id != id))
+                throw new ToolException("A previously existing restore folder changed. Inspect the target before resuming.");
+            return id;
+        }
+
+        var state = await job.ReadAsync(index, ct);
+        TargetItem? folder = null;
+        if (state is not null)
+        {
+            CheckProgressParent(state, parentId);
+            folder = await target.FindAsync(parentId, step.Name, ct);
+            if ((folder is not null && folder.Kind != ItemKind.Folder) ||
+                (state.Written is { } known && folder?.Id != known.Id))
+                throw new ToolException("A restore folder changed after an earlier attempt. Inspect the target before resuming.");
+        }
+        else
+        {
+            await job.SaveAsync(index, new RestoreProgress(parentId), ct);
+        }
+        folder ??= await target.CreateFolderAsync(parentId, step.Name, ct);
+        if (folder.Kind != ItemKind.Folder)
+            throw new ToolException("The restore did not create a folder.");
+        await job.SaveAsync(index, new RestoreProgress(parentId, folder, Verified: true), ct);
+        return folder.Id;
+    }
+
+    private async Task<string> RestoreFileAsync(
+        RestoreJournal job, int index, RestoreStep step, Entry entry, string parentId, ScratchDisk disk, CancellationToken ct)
+    {
+        var original = step.Action == RestoreAction.ReplaceFile
+            ? step.Current ?? throw new ToolException("Missing target file in conditional restore plan.")
+            : null;
+        var progress = await job.ReadAsync(index, ct);
+        if (progress is not null)
+        {
+            CheckProgressParent(progress, parentId);
+            if (await ReconcileFileAsync(step, entry, original, progress, ct) is { } recovered)
+            {
+                await job.SaveAsync(index, new RestoreProgress(parentId, recovered, Verified: true), ct);
+                return recovered.Id;
+            }
+        }
+
+        await using var download = await archive.DownloadVerifiedAsync(entry, disk, diagnostics, ct);
+        var state = progress ?? new RestoreProgress(parentId);
+        if (progress is null)
+            await job.SaveAsync(index, state, ct);
+
+        for (var attempt = 0; ; attempt++)
+        {
+            TargetItem written;
+            try
+            {
+                written = await target.WriteFileAsync(parentId, step.Name, original, download.Content, ct,
+                    new UploadResume(state.Upload, SaveSessionAsync));
+            }
+            catch (UploadSessionExpiredException)
+            {
+                var recovered = await ReconcileFileAsync(step, entry, original, state, ct);
+                if (recovered is not null)
+                {
+                    await job.SaveAsync(index, new RestoreProgress(parentId, recovered, Verified: true), ct);
+                    download.RemoveOnClose();
+                    return recovered.Id;
+                }
+                if (attempt != 0 || state.Upload is not { CommitAttempted: false })
+                    throw new ToolException("The upload session expired and a final write cannot be ruled out. Inspect the target before retrying.");
+                state = state with { Upload = null };
+                await job.SaveAsync(index, state, ct);
+                download.Content.Position = 0;
+                continue;
+            }
+            if (original is not null && written.Id != original.Id)
+                throw new ToolException("The update returned an unexpected target file ID. Inspect the incomplete restore run.");
+            await job.SaveAsync(index, new RestoreProgress(parentId, written), ct);
+            await VerifyFileAsync(written, entry, ct);
+            await job.SaveAsync(index, new RestoreProgress(parentId, written, Verified: true), ct);
+            download.RemoveOnClose();
+            return written.Id;
+        }
+
+        async Task SaveSessionAsync(UploadSessionState session, CancellationToken token)
+        {
+            state = state with { Upload = session };
+            await job.SaveAsync(index, state, token);
+        }
+    }
+
+    private async Task<TargetItem?> ReconcileFileAsync(
+        RestoreStep step, Entry entry, TargetItem? original, RestoreProgress state, CancellationToken ct)
+    {
+        var found = await target.FindAsync(state.ParentId, step.Name, ct);
+        var expectedId = state.Written?.Id ?? original?.Id;
+        if (found is null && expectedId is null)
+            return null;
+        if (found is not { Kind: ItemKind.File } || (expectedId is not null && found.Id != expectedId))
+            throw new ToolException("A restore target changed after an earlier attempt. Inspect it before resuming.");
+        if (state.Written is null && original is not null && found.ETag == original.ETag)
+            return null;
+
+        if (state is not { Verified: true, Written.ETag: { } tag } || found.ETag != tag || found.Size != entry.Size)
+            await VerifyFileAsync(found, entry, ct);
+        return found;
+    }
+
+    private async Task VerifyFileAsync(TargetItem item, Entry entry, CancellationToken ct)
+    {
+        if (item.Kind != ItemKind.File || item.Size != entry.Size ||
+            await target.HashFileAsync(item.Id, ct) != entry.Sha256)
+            throw new ToolException("A restore target failed verification. Inspect the incomplete restore run before retrying.");
+    }
+
+    private static void CheckProgressParent(RestoreProgress state, string parentId)
+    {
+        if (state.ParentId != parentId || (state.Verified && state.Written is null))
+            throw new ToolException("A restore target parent or journal record changed. Inspect the restore run before retrying.");
     }
 
     private async Task<List<RestoreStep>> PlanAsync(

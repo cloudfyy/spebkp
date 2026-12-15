@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -211,6 +212,183 @@ public sealed class WorkflowTests : IDisposable
         Assert.Empty(scratchDirectory.GetFiles("*.part", SearchOption.AllDirectories));
     }
 
+    [Fact]
+    public async Task Parallel_backup_respects_the_byte_budget_and_commits_after_all_files_finish()
+    {
+        var gate = new TransferGate();
+        var source = new FakeSource { BeforeCopy = gate.WaitAsync };
+        source.Set("cursor", File("one", "root", "One", "aa"), File("two", "root", "Two", "bb"), File("three", "root", "Three", "cc"));
+        var archive = new Archive(new MemoryObjects(), "scope");
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null, new TransferLimits(3, 4));
+        var pending = backup.RunAsync(false, false, false, default);
+        try
+        {
+            await gate.WaitForTwoAsync();
+            Assert.Equal(2, gate.Started);
+            Assert.Null(await archive.ReadHeadAsync(default));
+        }
+        finally
+        {
+            gate.Release();
+            await pending;
+        }
+        Assert.Equal(3, gate.Started);
+        var point = await pending;
+        Assert.Equal(3, point.Items);
+        Assert.Equal(point.Id, (await archive.ReadSnapshotAsync(new Selection("latest", null, null), default)).Point.Id);
+    }
+
+    [Fact]
+    public async Task Parallel_restore_waits_for_parent_folders_and_does_not_share_an_active_scratch_key()
+    {
+        var objects = new MemoryObjects();
+        var archive = new Archive(objects, "scope");
+        var source = new FakeSource();
+        source.Set("cursor", Folder("folder", "root", "Folder"),
+            File("one", "folder", "Alpha", "same"), File("two", "folder", "Beta", "different"), File("three", "folder", "Gamma", "same"));
+        var point = await new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        var gate = new TransferGate();
+        var target = new FakeTarget { BeforeWrite = (_, _, ct) => gate.WaitAsync(ct) };
+        var restore = new RestoreEngine(archive, target, Disk, TextWriter.Null, new TransferLimits(3, 128));
+        var pending = restore.RunAsync(snapshot, "b!target", null, null, ConflictMode.Skip, true, default);
+        try
+        {
+            await gate.WaitForTwoAsync();
+            Assert.Equal(2, gate.Started);
+            Assert.NotNull(await target.FindAsync("target", "Folder", default));
+            Assert.DoesNotContain(objects.Keys(Area.State, "restore-audit/"), key => key.EndsWith("-completed.json", StringComparison.Ordinal));
+        }
+        finally
+        {
+            gate.Release();
+            await pending;
+        }
+        Assert.Equal(3, (await pending).FilesVerified);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Restore_reconciles_a_lost_write_response_without_a_second_rename_or_version(bool rename, bool diverged)
+    {
+        var bytes = "replacement";
+        var archive = new Archive(new MemoryObjects(), "scope");
+        var source = new FakeSource();
+        source.Set("cursor", Folder("folder", "root", "Folder"),
+            File("one", "folder", "Alpha", "first"), File("two", "folder", "Beta", bytes));
+        var point = await new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        var target = new FakeTarget();
+        var folder = await target.CreateFolderAsync("target", "Folder", default);
+        using (var original = new MemoryStream("original"u8.ToArray()))
+            await target.WriteFileAsync(folder.Id, "Beta", null, original, default);
+        target.AfterWrite = name =>
+        {
+            if (name.StartsWith("Beta", StringComparison.Ordinal))
+                throw new IOException("Synthetic lost upload response.");
+        };
+        var mode = rename ? ConflictMode.Rename : ConflictMode.Version;
+        Task<RestoreSummary> Run(string? id = null, string? into = null) =>
+            new RestoreEngine(archive, target, Disk, TextWriter.Null)
+                .RunAsync(snapshot, "b!target", null, into, mode, true, default, id);
+
+        await Assert.ThrowsAsync<IOException>(() => Run());
+        var runId = RestoreRunId();
+        target.AfterWrite = null;
+        Assert.Equal(3, target.Writes);
+        await Assert.ThrowsAsync<ToolException>(() => Run(runId, "different"));
+        if (diverged)
+        {
+            var destination = Assert.Single(target.Files, file => file.Value == bytes).Key;
+            var current = await target.FindAsync(destination.Parent, destination.Name, default);
+            using (var modified = new MemoryStream("edited"u8.ToArray()))
+                await target.WriteFileAsync(destination.Parent, destination.Name, current, modified, default);
+            var failure = await Assert.ThrowsAsync<ToolException>(() => Run(runId));
+            Assert.Contains("failed verification", failure.Message);
+            Assert.Equal(4, target.Writes);
+            Assert.Equal("edited", target.Files[destination]);
+            return;
+        }
+        var summary = await Run(runId);
+        Assert.Equal(runId, summary.RunId);
+        Assert.Equal(2, summary.FilesVerified);
+        Assert.Equal(3, target.Writes);
+        Assert.Single(target.Files, file => file.Value == bytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expired_upload_is_recreated_only_when_no_commit_was_attempted(bool commitAttempted)
+    {
+        var archive = new Archive(new MemoryObjects(), "scope");
+        var source = new FakeSource();
+        source.Set("cursor", File("file", "root", "Demo", "a"));
+        var point = await new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        var target = new FakeTarget();
+        const string url = "https://transfer.example.invalid/session";
+        var tries = 0;
+        target.BeforeWrite = async (_, resume, ct) =>
+        {
+            switch (++tries)
+            {
+                case 1:
+                    Assert.NotNull(resume);
+                    await resume.SaveAsync(new UploadSessionState(url, commitAttempted), ct);
+                    throw new IOException("Synthetic interruption.");
+                case 2:
+                    Assert.Equal(url, resume?.Session?.Url);
+                    throw new UploadSessionExpiredException();
+                default:
+                    Assert.Null(resume?.Session);
+                    break;
+            }
+        };
+        Task<RestoreSummary> Run(string? id = null) => new RestoreEngine(archive, target, Disk, TextWriter.Null)
+            .RunAsync(snapshot, "b!target", null, null, ConflictMode.Skip, true, default, id);
+
+        await Assert.ThrowsAsync<IOException>(() => Run());
+        var runId = RestoreRunId();
+        if (commitAttempted)
+        {
+            var error = await Assert.ThrowsAsync<ToolException>(() => Run(runId));
+            Assert.Contains("final write cannot be ruled out", error.Message);
+            Assert.DoesNotContain(url, error.Message);
+            Assert.Equal(2, tries);
+            Assert.Equal(0, target.Writes);
+        }
+        else
+        {
+            Assert.Equal(1, (await Run(runId)).FilesVerified);
+            Assert.Equal(3, tries);
+            Assert.Equal(1, target.Writes);
+        }
+    }
+
+    private string RestoreRunId() =>
+        Assert.Single(scratchDirectory.GetDirectories("restore-jobs").SelectMany(directory => directory.GetDirectories())).Name;
+
+    private sealed class TransferGate
+    {
+        private readonly TaskCompletionSource two = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int started;
+
+        public int Started => Volatile.Read(ref started);
+        public Task WaitForTwoAsync() => two.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        public void Release() => release.TrySetResult();
+
+        public Task WaitAsync(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref started) == 2)
+                two.TrySetResult();
+            return release.Task.WaitAsync(ct);
+        }
+    }
+
     private static byte[] LargeFile()
     {
         var bytes = new byte[ScratchDisk.RangeSize + 7];
@@ -229,11 +407,13 @@ public sealed class WorkflowTests : IDisposable
     {
         private Delta delta = new("root", "cursor", new Dictionary<string, Entry>());
         public string? LastCursor { get; private set; }
-        public int Copies { get; private set; }
+        private int copies;
+        public int Copies => copies;
         public bool ExpireCursor { get; set; }
         public byte[]? LargeBytes { get; init; }
         public long? InterruptAt { get; set; }
         public List<long> Ranges { get; } = [];
+        public Func<CancellationToken, Task>? BeforeCopy { get; init; }
 
         public void Set(string cursor, params Entry[] entries) => delta = new("root", cursor, entries.ToDictionary(item => item.Id));
 
@@ -247,7 +427,9 @@ public sealed class WorkflowTests : IDisposable
 
         public async Task CopyFileAsync(Entry item, Stream destination, CancellationToken ct)
         {
-            Copies++;
+            Interlocked.Increment(ref copies);
+            if (BeforeCopy is not null)
+                await BeforeCopy(ct);
             await destination.WriteAsync(Encoding.UTF8.GetBytes(item.CTag ?? throw new InvalidOperationException()), ct);
         }
 
@@ -271,9 +453,12 @@ public sealed class WorkflowTests : IDisposable
 
     private sealed class FakeTarget : ITargetDrive
     {
-        private readonly Dictionary<(string Parent, string Name), TargetItem> items = [];
-        public Dictionary<(string Parent, string Name), string> Files { get; } = [];
-        public int Writes { get; private set; }
+        private readonly ConcurrentDictionary<(string Parent, string Name), TargetItem> items = [];
+        private int writes;
+        public ConcurrentDictionary<(string Parent, string Name), string> Files { get; } = [];
+        public int Writes => writes;
+        public Func<string, UploadResume?, CancellationToken, Task>? BeforeWrite { get; set; }
+        public Action<string>? AfterWrite { get; set; }
 
         public Task<string> RootIdAsync(CancellationToken ct) => Task.FromResult("target");
         public Task<bool> IsVersioningEnabledAsync(CancellationToken ct) => Task.FromResult(true);
@@ -283,17 +468,24 @@ public sealed class WorkflowTests : IDisposable
         public Task<TargetItem> CreateFolderAsync(string parentId, string name, CancellationToken ct)
         {
             var folder = new TargetItem(Format.NewId(), ItemKind.Folder, 0, "\"folder\"");
-            items.Add((parentId, name), folder);
+            if (!items.TryAdd((parentId, name), folder))
+                throw new ToolException("The synthetic folder already exists.");
             return Task.FromResult(folder);
         }
 
-        public async Task<TargetItem> WriteFileAsync(string parentId, string name, TargetItem? existing, Stream content, CancellationToken ct)
+        public async Task<TargetItem> WriteFileAsync(string parentId, string name, TargetItem? existing, Stream content, CancellationToken ct,
+            UploadResume? resume = null)
         {
-            Writes++;
+            if (parentId != "target" && !items.Values.Any(item => item.Id == parentId && item.Kind == ItemKind.Folder))
+                throw new ToolException("The synthetic parent folder must exist before a file is written.");
+            if (BeforeWrite is not null)
+                await BeforeWrite(name, resume, ct);
             using var reader = new StreamReader(content, leaveOpen: true);
-            var file = new TargetItem(existing?.Id ?? Format.NewId(), ItemKind.File, content.Length, "\"file\"");
+            var file = new TargetItem(existing?.Id ?? Format.NewId(), ItemKind.File, content.Length, $"\"{Format.NewId()}\"");
             items[(parentId, name)] = file;
             Files[(parentId, name)] = await reader.ReadToEndAsync(ct);
+            Interlocked.Increment(ref writes);
+            AfterWrite?.Invoke(name);
             return file;
         }
 
@@ -303,7 +495,7 @@ public sealed class WorkflowTests : IDisposable
 
     private sealed class MemoryObjects : IObjectStore
     {
-        private readonly Dictionary<(Area Area, string Key), (byte[] Bytes, string ETag)> items = [];
+        private readonly ConcurrentDictionary<(Area Area, string Key), (byte[] Bytes, string ETag)> items = [];
         public bool RejectNextHeadWrite { get; set; }
         public long? InterruptAt { get; set; }
         public List<long> Ranges { get; } = [];
@@ -332,12 +524,13 @@ public sealed class WorkflowTests : IDisposable
                 RejectNextHeadWrite = false;
                 return false;
             }
-            if (items.TryGetValue((area, key), out var current) ? current.ETag != ifMatch : ifMatch is not null)
-                return false;
             using var copy = new MemoryStream();
             await body.CopyToAsync(copy, ct);
-            Replace(area, key, copy.ToArray());
-            return true;
+            var next = (copy.ToArray(), Format.NewId());
+            if (ifMatch is null)
+                return items.TryAdd((area, key), next);
+            return items.TryGetValue((area, key), out var current) && current.ETag == ifMatch &&
+                items.TryUpdate((area, key), next, current);
         }
 
         public async IAsyncEnumerable<string> ListAsync(Area area, string prefix, [EnumeratorCancellation] CancellationToken ct)
@@ -353,7 +546,7 @@ public sealed class WorkflowTests : IDisposable
         public IEnumerable<string> Keys(Area area, string prefix) =>
             items.Keys.Where(item => item.Area == area && item.Key.StartsWith(prefix, StringComparison.Ordinal)).Select(item => item.Key);
         public void Replace(Area area, string key, byte[] value) => items[(area, key)] = (value, Format.NewId());
-        public void Remove(Area area, string key) => items.Remove((area, key));
-        public void DropState() => items.Remove((Area.State, Assert.Single(Keys(Area.State, "heads/"))));
+        public void Remove(Area area, string key) => items.TryRemove((area, key), out _);
+        public void DropState() => Remove(Area.State, Assert.Single(Keys(Area.State, "heads/")));
     }
 }

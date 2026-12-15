@@ -96,14 +96,17 @@ permissions, sharing links, sensitivity labels, custom columns, or
 system-managed timestamps. It does not create containers or restore their
 settings. Provision and authorize a replacement container before using it.
 
-Sensitivity-labeled files can restrict app-only writes. Large uploads retry
-transient range failures in the current session. After process failure,
+Sensitivity-labeled files can restrict app-only writes. After process failure,
 backup resumes from the last committed checkpoint, not a saved Graph page.
 The [download workspace](../src/SpeBackup/ScratchDisk.cs) independently resumes
 large SPE and Blob downloads from locally confirmed ranges. It flushes bytes
-before advancing each marker and checks source versions. It does not resume
-a restore job or a Graph upload session. Scale-test in-memory catalog and
-manifest materialization before setting production RPO or RTO.
+before advancing each marker and checks source versions. The local
+[restore journal](../src/SpeBackup/RestoreJournal.cs) fixes the plan, records
+write intent, and distinguishes verified writes from uncertain writes.
+An interrupted Graph upload can continue from its server-reported offset.
+An unverifiable final write stops the job rather than repeating it.
+Scale-test in-memory catalog and manifest materialization before setting
+production RPO or RTO.
 
 Public API references: [SPE file management](https://learn.microsoft.com/en-us/sharepoint/dev/embedded/build/manage-files),
 [national cloud endpoints](https://learn.microsoft.com/en-us/graph/deployments),
@@ -116,21 +119,21 @@ and [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-crea
 - [x] Resume interrupted source-file downloads across runs by persisting
       completed ranges and checking that the source version still matches.
       Requires chunked downloads.
-- [ ] Download multiple source files concurrently with a configurable limit,
+- [x] Download multiple source files concurrently with a configurable limit,
       while honoring Graph throttling and preserving checkpoint consistency.
 
 ## Restore TODOs
 
-- [ ] Persist per-file restore progress and resume interrupted jobs. Verify
+- [x] Persist per-file restore progress and resume interrupted jobs. Verify
       writes whose outcome is uncertain before retrying to avoid duplicate
       files or versions.
 - [x] Download large archive blobs using explicit byte ranges.
 - [x] Resume partial Blob downloads across runs by persisting completed ranges
       and checking the Blob ETag.
-- [ ] Resume valid SPE upload sessions after restart from the server-confirmed
+- [x] Resume valid SPE upload sessions after restart from the server-confirmed
       offset. Handle expired sessions without duplicating writes. Requires
       durable progress; keep session URLs out of logs.
-- [ ] Restore multiple files concurrently after their parent folders are ready.
+- [x] Restore multiple files concurrently after their parent folders are ready.
       Limit concurrency and scratch space, respect Graph throttling, and send
       chunks for each individual upload in order.
 

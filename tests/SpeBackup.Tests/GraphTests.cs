@@ -211,6 +211,47 @@ public sealed class GraphTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task Saved_upload_session_uses_the_server_offset_and_records_intent_before_the_final_range(bool exists, bool closedRange)
+    {
+        const int boundary = 32 * 320 * 1024;
+        var suffix = closedRange ? $"{boundary}-{boundary + 2}" : $"{boundary}-";
+        var savedFinalIntent = false;
+        using var client = Client(
+            request =>
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                Assert.Equal(Transfer, request.RequestUri);
+                Assert.Null(request.Headers.Authorization);
+                return exists ? Json($$"""{"nextExpectedRanges":["{{suffix}}"]}""") :
+                    new HttpResponseMessage(HttpStatusCode.NotFound);
+            },
+            request =>
+            {
+                Assert.True(savedFinalIntent);
+                CheckRange(request, boundary, boundary + 2, boundary + 3);
+                return Json($$$"""{"id":"large","size":{{{boundary + 3}}},"file":{}}""", HttpStatusCode.Created);
+            });
+        using var content = new MemoryStream(new byte[boundary + 3]);
+        var resume = new UploadResume(new UploadSessionState(Transfer.AbsoluteUri), (state, _) =>
+        {
+            Assert.Equal(Transfer.AbsoluteUri, state.Url);
+            savedFinalIntent = state.CommitAttempted;
+            return Task.CompletedTask;
+        });
+        if (exists)
+            Assert.Equal("large", (await Drive(client).WriteFileAsync("root", "Demo", null, content, default, resume)).Id);
+        else
+        {
+            await Assert.ThrowsAsync<UploadSessionExpiredException>(() =>
+                Drive(client).WriteFileAsync("root", "Demo", null, content, default, resume));
+            Assert.False(savedFinalIntent);
+        }
+    }
+
+    [Theory]
     [InlineData(null, Graph, ".sharepoint.cn")]
     [InlineData("global", "https://graph.microsoft.com", ".sharepoint.com")]
     public async Task Target_verification_uses_the_selected_cloud_and_does_not_forward_authentication(

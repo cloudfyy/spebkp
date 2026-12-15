@@ -25,6 +25,8 @@ function dotnet {
         LogContainer = $env:SPE_LOG_CONTAINER
         LogDirectory = $env:SPE_LOG_DIR
         ScratchDirectory = $env:SPE_SCRATCH_DIR
+        TransferConcurrency = $env:SPE_TRANSFER_CONCURRENCY
+        TransferBudget = $env:SPE_TRANSFER_MAX_BYTES
     })
     $global:LASTEXITCODE = 0
     switch ($args[1]) {
@@ -63,12 +65,14 @@ try {
                 SPE_MI_CLIENT_ID = 'restore-identity'
                 SPE_RESTORE_CLIENT_ID = 'restore-app'
                 SPE_RESTORE_SECRET_NAME = 'restore-secret-name'
+                SPE_TRANSFER_CONCURRENCY = '2'
+                SPE_TRANSFER_MAX_BYTES = '67108864'
             }
         }
     }
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
-    @{ source = 'b!source'; target = 'b!target'; at = '2000-01-01T00:00:00Z'; path = 'A folder/Note.txt' } |
-        ConvertTo-Json | Set-Content -LiteralPath $restore
+    $restoreRequest = @{ source = 'b!source'; target = 'b!target'; at = '2000-01-01T00:00:00Z'; path = 'A folder/Note.txt' }
+    $restoreRequest | ConvertTo-Json | Set-Content -LiteralPath $restore
 
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -ConfigDirectory $fixture -ApplicationPath $app `
         -ExpectedDataDiskDirectory '/mnt/spe data'
@@ -77,8 +81,13 @@ try {
     Assert-Test ($preview.LogContainer -eq 'spe-logs' -and $preview.LogDirectory -eq '/mnt/spe data/logs' -and
         $preview.ScratchDirectory -eq '/mnt/spe data/scratch') 'Restore did not use the configured data disk.'
     Assert-Test ('A folder/Note.txt' -in $preview.Arguments -and '2000-01-01T00:00:00Z' -in $preview.Arguments) 'Restore input did not survive argument binding.'
+    $restoreRequest['resumeRunId'] = 'b' * 32
+    $restoreRequest | ConvertTo-Json | Set-Content -LiteralPath $restore
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -Apply -ConfigDirectory $fixture -ApplicationPath $app
-    Assert-Test ('--apply' -in $fixtureState.calls[1].Arguments) 'Confirmed restore did not pass --apply.'
+    $applied = $fixtureState.calls[1]
+    Assert-Test ('--apply' -in $applied.Arguments -and '--resume' -in $applied.Arguments -and ('b' * 32) -in $applied.Arguments `
+        -and $applied.TransferConcurrency -eq '2' -and $applied.TransferBudget -eq '67108864') `
+        'Confirmed restore did not pass resume and transfer settings.'
 
     $now = [DateTimeOffset]::UtcNow
     $thisMonth = [DateTimeOffset]::new($now.Year, $now.Month, 1, 0, 0, 0, [TimeSpan]::Zero)
@@ -109,8 +118,9 @@ try {
     $workerConfig.Remove('dataDiskDirectory')
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
-    Assert-Test ($null -eq $fixtureState.calls[-1].LogContainer -and $fixtureState.calls[-1].LogDirectory -eq '/var/lib/spe-backup/logs') `
-        'A legacy worker configuration did not retain local-only logging.'
+    Assert-Test ($null -eq $fixtureState.calls[-1].LogContainer -and $fixtureState.calls[-1].LogDirectory -eq '/var/lib/spe-backup/logs' `
+        -and $null -eq $fixtureState.calls[-1].TransferConcurrency -and $null -eq $fixtureState.calls[-1].TransferBudget) `
+        'A legacy worker configuration did not retain default transfer and logging behavior.'
 
     $fixtureState.mounted = $false
     $callCount = $fixtureState.calls.Count

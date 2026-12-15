@@ -15,6 +15,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     private const string ItemFields = "id,name,parentReference,folder,file,deleted,size,eTag,cTag,lastModifiedDateTime";
     private readonly string drive = $"drives/{Segment(container)}";
     private readonly string storage = $"storage/fileStorage/containers/{Segment(container)}";
+    private long throttleUntil;
 
     public async Task<Delta> ReadDeltaAsync(string? cursor, CancellationToken ct)
     {
@@ -58,7 +59,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         using (var response = await OpenFileAsync(item.Id, ct))
         {
             await using var body = await response.Content.ReadAsStreamAsync(ct);
-            await body.CopyToAsync(destination, ct);
+            await RangeSource.CopyWholeBodyAsync(body, destination, item.Size, ct);
         }
         await ReadMatchingSourceAsync(item, includeDownloadUrl: false, ct);
     }
@@ -168,7 +169,8 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return item;
     }
 
-    public async Task<TargetItem> WriteFileAsync(string parentId, string name, TargetItem? existing, Stream content, CancellationToken ct)
+    public async Task<TargetItem> WriteFileAsync(
+        string parentId, string name, TargetItem? existing, Stream content, CancellationToken ct, UploadResume? resume = null)
     {
         var path = existing is null
             ? $"{drive}/items/{Segment(parentId)}:/{Segment(name)}:"
@@ -177,12 +179,21 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             ?? throw new ToolException("A conditional update needs the target ETag.");
         if (content.Length <= ChunkSize)
         {
+            if (resume?.Session is not null)
+                throw new ToolException("The saved upload session is not valid for this file size.");
             var suffix = existing is null ? "/content?@microsoft.graph.conflictBehavior=fail" : "/content";
             using var response = await SendGraphAsync(HttpMethod.Put, Endpoint(path + suffix), ct,
                 () => new StreamContent(content) { Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") } },
                 ifMatch: etag, createOnly: existing is null);
             Require(response, "upload the target file", HttpStatusCode.OK, HttpStatusCode.Created);
             return ReadTarget(await ReadObjectAsync(response, ct));
+        }
+
+        if (resume?.Session is { } saved)
+        {
+            var url = UploadLink(saved.Url);
+            var offset = await ReadUploadOffsetAsync(url, content.Length, resumable: true, ct);
+            return await UploadRangesAsync(url, content, offset, resume, ct);
         }
 
         using var created = await SendGraphAsync(HttpMethod.Post, Endpoint($"{path}/createUploadSession"), ct,
@@ -195,10 +206,10 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
                 }
             }), ifMatch: etag);
         Require(created, "create an upload session", HttpStatusCode.OK);
-        var upload = Text(await ReadObjectAsync(created, ct), "uploadUrl") is { } link
-            && Uri.TryCreate(link, UriKind.Absolute, out var uri)
-            ? TransferLink(uri) : throw new ToolException("Graph did not provide an upload address.");
-        return await UploadRangesAsync(upload, content, ct);
+        var upload = UploadLink(Text(await ReadObjectAsync(created, ct), "uploadUrl"));
+        if (resume is not null)
+            await resume.SaveAsync(new UploadSessionState(upload.AbsoluteUri), ct);
+        return await UploadRangesAsync(upload, content, offset: 0, resume, ct);
     }
 
     public async Task<string> HashFileAsync(string itemId, CancellationToken ct)
@@ -208,47 +219,78 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return Format.Hash(await SHA256.HashDataAsync(body, ct));
     }
 
-    private async Task<TargetItem> UploadRangesAsync(Uri url, Stream content, CancellationToken ct)
+    private async Task<TargetItem> UploadRangesAsync(Uri url, Stream content, long offset, UploadResume? resume, CancellationToken ct)
     {
         var buffer = new byte[ChunkSize];
         var total = content.Length;
-        long offset = 0;
+        content.Position = offset;
         while (offset < total)
         {
             var count = (int)Math.Min(buffer.Length, total - offset);
             await content.ReadExactlyAsync(buffer.AsMemory(0, count), ct);
+            if (offset + count == total && resume is not null && resume.Session is not { CommitAttempted: true })
+                await resume.SaveAsync(new UploadSessionState(url.AbsoluteUri, commitAttempted: true), ct);
             using var response = await SendAsync(() =>
             {
                 var body = new ByteArrayContent(buffer, 0, count);
                 body.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + count - 1, total);
                 return new HttpRequestMessage(HttpMethod.Put, url) { Content = body };
             }, retryable: true, ct);
+            CheckSessionExists(response, resume is not null);
             if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
             {
                 if (offset + count != total)
                     throw new ToolException("An upload session reported completion before the last range.");
                 return ReadTarget(await ReadObjectAsync(response, ct));
             }
+            long serverOffset;
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                serverOffset = await ReadUploadOffsetAsync(url, total, resume is not null, ct);
+            else
             {
-                using var status = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retryable: true, ct);
-                Require(status, "check an uncertain upload range", HttpStatusCode.OK);
-                offset = CheckRange(await ReadObjectAsync(status, ct), offset + count, total);
-                continue;
+                Require(response, "upload a target byte range", HttpStatusCode.Accepted);
+                serverOffset = ParseUploadOffset(await ReadObjectAsync(response, ct), total);
             }
-            Require(response, "upload a target byte range", HttpStatusCode.Accepted);
-            offset = CheckRange(await ReadObjectAsync(response, ct), offset + count, total);
+            if (serverOffset != offset + count)
+                throw new ToolException("The upload session did not confirm the requested byte range. Resume the restore to recheck it.");
+            offset = serverOffset;
         }
         throw new ToolException("The upload session did not confirm a committed file. Inspect the target before retrying.");
     }
 
-    private static long CheckRange(JsonElement response, long expected, long total)
+    private Uri UploadLink(string? link) =>
+        Uri.TryCreate(link, UriKind.Absolute, out var uri) ? TransferLink(uri) :
+        throw new ToolException("Graph did not provide a valid upload address.");
+
+    private async Task<long> ReadUploadOffsetAsync(Uri url, long total, bool resumable, CancellationToken ct)
+    {
+        using var status = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retryable: true, ct);
+        CheckSessionExists(status, resumable);
+        Require(status, "check the upload session status", HttpStatusCode.OK);
+        return ParseUploadOffset(await ReadObjectAsync(status, ct), total);
+    }
+
+    private static void CheckSessionExists(HttpResponseMessage response, bool resumable)
+    {
+        if (resumable && response.StatusCode is (HttpStatusCode.NotFound or HttpStatusCode.Gone))
+            throw new UploadSessionExpiredException();
+    }
+
+    private static long ParseUploadOffset(JsonElement response, long total)
     {
         var ranges = ReadArray(response, "nextExpectedRanges");
-        var first = ranges.GetArrayLength() > 0 && ranges[0].ValueKind == JsonValueKind.String ? ranges[0].GetString() : null;
-        if (ranges.GetArrayLength() != 1 || expected >= total || first != $"{expected.ToString(CultureInfo.InvariantCulture)}-")
-            throw new ToolException("The upload session returned an unexpected byte range. Inspect the target before retrying.");
-        return expected;
+        var error = "The upload session did not return a valid sequential byte range. Inspect the target before retrying.";
+        if (ranges.GetArrayLength() != 1 || ranges[0].ValueKind != JsonValueKind.String ||
+            ranges[0].GetString() is not { Length: > 1 } suffix)
+            throw new ToolException(error);
+        var separator = suffix.IndexOf('-');
+        if (separator <= 0 ||
+            !long.TryParse(suffix.AsSpan(0, separator), NumberStyles.None, CultureInfo.InvariantCulture, out var offset) ||
+            offset < 0 || offset >= total || offset % ChunkSize != 0 ||
+            (separator != suffix.Length - 1 && (!long.TryParse(suffix.AsSpan(separator + 1), NumberStyles.None,
+                CultureInfo.InvariantCulture, out var last) || last != total - 1)))
+            throw new ToolException(error);
+        return offset;
     }
 
     private async Task<HttpResponseMessage> OpenFileAsync(string id, CancellationToken ct)
@@ -322,6 +364,9 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         const int maxRetries = 4;
         for (var attempt = 0; ; attempt++)
         {
+            long remaining;
+            while ((remaining = Volatile.Read(ref throttleUntil) - Environment.TickCount64) > 0)
+                await Task.Delay(TimeSpan.FromMilliseconds(remaining), ct);
             using var request = factory();
             HttpResponseMessage response;
             try
@@ -341,8 +386,25 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
                 var hint = retry?.Delta ?? retry?.Date - DateTimeOffset.UtcNow;
                 if (hint > TimeSpan.FromMinutes(5))
                     throw new ToolException($"Graph requested a long retry delay (HTTP {(int)response.StatusCode}). Retry the job later.");
-                await Task.Delay(hint is { } delay && delay >= TimeSpan.Zero ? delay : Backoff(attempt), ct);
+                var wait = hint is { } delay && delay >= TimeSpan.Zero ? delay : Backoff(attempt);
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                    DelayOtherRequests(wait);
+                else
+                    await Task.Delay(wait, ct);
             }
+        }
+    }
+
+    private void DelayOtherRequests(TimeSpan delay)
+    {
+        var until = Environment.TickCount64 + (long)Math.Ceiling(delay.TotalMilliseconds);
+        var current = Volatile.Read(ref throttleUntil);
+        while (until > current)
+        {
+            var observed = Interlocked.CompareExchange(ref throttleUntil, until, current);
+            if (observed == current)
+                return;
+            current = observed;
         }
     }
 

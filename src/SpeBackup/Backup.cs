@@ -4,7 +4,8 @@ namespace SpeBackup;
 
 internal sealed class CursorExpiredException : Exception;
 
-internal sealed class BackupEngine(Archive archive, ISourceDrive source, ScratchDisk scratch, TextWriter diagnostics)
+internal sealed class BackupEngine(
+    Archive archive, ISourceDrive source, ScratchDisk scratch, TextWriter diagnostics, TransferLimits? limits = null)
 {
     public async Task<Checkpoint> RunAsync(bool full, bool daily, bool captureAccess, CancellationToken ct)
     {
@@ -30,6 +31,8 @@ internal sealed class BackupEngine(Archive archive, ISourceDrive source, Scratch
         var before = previous?.Entries ?? new Dictionary<string, Entry>(StringComparer.Ordinal);
         var after = ApplyDelta(before, delta);
         EntryTree.Build(delta.RootId, after, requireHashes: false);
+        var transfers = limits ?? TransferLimits.Serial;
+        var files = new List<Entry>();
         foreach (var item in delta.Entries.Values)
         {
             if (item.Kind != ItemKind.File || !after.ContainsKey(item.Id))
@@ -39,18 +42,28 @@ internal sealed class BackupEngine(Archive archive, ISourceDrive source, Scratch
                 after[item.Id] = item with { Sha256 = old.Sha256 };
                 continue;
             }
-            await using var download = await scratch.DownloadAsync(
-                item.Size, (destination, token) => source.CopyFileAsync(item, destination, token),
-                token => source.OpenFileRangesAsync(item, token), diagnostics, ct);
-            var file = download.Content;
-            if (file.Length != item.Size)
-                throw new ToolException("Source file length changed during backup. No checkpoint was published; retry the run.");
-            var hash = Format.Hash(await SHA256.HashDataAsync(file, ct));
-            file.Position = 0;
-            await archive.StoreContentAsync(hash, file, ct);
-            download.RemoveOnClose();
-            after[item.Id] = item with { Sha256 = hash };
+            transfers.CheckFileSize(item.Size);
+            files.Add(item);
         }
+        var completed = new Entry[files.Count];
+        await transfers.RunAsync(Enumerable.Range(0, files.Count), index => files[index].Size, scratchKey: null,
+            async (index, token) =>
+            {
+                var item = files[index];
+                await using var download = await scratch.DownloadAsync(
+                    item.Size, (destination, cancellation) => source.CopyFileAsync(item, destination, cancellation),
+                    cancellation => source.OpenFileRangesAsync(item, cancellation), diagnostics, token);
+                var file = download.Content;
+                if (file.Length != item.Size)
+                    throw new ToolException("Source file length changed during backup. No checkpoint was published; retry the run.");
+                var hash = Format.Hash(await SHA256.HashDataAsync(file, token));
+                file.Position = 0;
+                await archive.StoreContentAsync(hash, file, token);
+                download.RemoveOnClose();
+                completed[index] = item with { Sha256 = hash };
+            }, ct);
+        foreach (var item in completed)
+            after[item.Id] = item;
         EntryTree.Build(delta.RootId, after);
         var materialized = previous is null || daily;
         var changes = materialized ? after.Values : Changes(before, after);
