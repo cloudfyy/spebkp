@@ -6,6 +6,9 @@ internal enum ContainerRole { Owner, Manager, Writer, Reader, PrincipalOwner }
 
 internal sealed record ContainerPermission(ContainerRole? Role, Guid? UserId, bool DirectUser)
 {
+    public static bool IsRestorableRole(ContainerRole? role) =>
+        role is ContainerRole.Owner or ContainerRole.Manager or ContainerRole.Writer or ContainerRole.Reader;
+
     public static ContainerPermission Read(JsonElement permission)
     {
         if (permission.ValueKind != JsonValueKind.Object)
@@ -40,7 +43,8 @@ internal sealed record ContainerPermission(ContainerRole? Role, Guid? UserId, bo
         parent.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;
 }
 
-internal sealed record ArchivedContainerAccess(string Checkpoint, string SourceContainer, ContainerPermission[] Permissions)
+internal sealed record ArchivedContainerAccess(
+    string Checkpoint, string SourceContainer, ContainerPermission[] Permissions, Guid? ContainerTypeId = null)
 {
     public static ArchivedContainerAccess FromAudit(string checkpoint, string scope, AccessAudit audit)
     {
@@ -50,7 +54,10 @@ internal sealed record ArchivedContainerAccess(string Checkpoint, string SourceC
             audit.Permissions is null)
             throw new ToolException("The container access report is invalid or does not match the backup source.");
 
-        return new ArchivedContainerAccess(checkpoint, container, audit.Permissions.Select(ContainerPermission.Read).ToArray());
+        var typeId = audit.Container.TryGetProperty("containerTypeId", out var rawType) &&
+            rawType.ValueKind == JsonValueKind.String && rawType.TryGetGuid(out var type) && type != Guid.Empty
+            ? type : (Guid?)null;
+        return new ArchivedContainerAccess(checkpoint, container, audit.Permissions.Select(ContainerPermission.Read).ToArray(), typeId);
     }
 }
 

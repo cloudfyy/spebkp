@@ -182,7 +182,11 @@ completion records are not accepted by current-file metadata restore.
   compares backed-up roles to the target using explicit Entra user mappings.
   An opt-in check uses the operator's Azure CLI login to verify mapped target
   users' directory status without adding directory scopes to the SPE worker
-  apps. It does not authorize or perform any planned write.
+  apps. Comparison never authorizes or performs any planned write.
+  [Grant recovery](./configuration.md#restore-approved-container-grants)
+  uses a separate credential, approved roles and a confirmed preview digest.
+  It adds missing direct roles with conflict behavior `fail` and verifies
+  their identity and role; it does not replace existing grants.
   `principalOwner` is a separate lifecycle role, not an ordinary `owner`
   assignment. Its [transfer API](https://learn.microsoft.com/en-us/graph/api/filestoragecontainer-transferprincipalownership?view=graph-rest-beta)
   is beta, delegated-only, and not documented for China; do not replay it.
@@ -247,9 +251,10 @@ separately; they do not relabel existing files.
 - [x] Complete container property backup, including `customProperties`. Apply
       supported properties and settings during restore; preserve read-only
       properties such as status for audit.
-- [ ] Capture the required container-level owner, manager, writer, and reader
-      assignments. Restore grants only after validating identity mappings and
-      receiving explicit approval.
+- [x] Capture container-level owner, manager, writer, and reader
+      assignments and add approved direct grants without replacing roles.
+      Verify the selected cloud's behavior in an authorized test tenant
+      before enabling production writes.
 - [x] Compare archived container roles against target grants for explicitly
       mapped users, without writing or inferring effective access.
 - [x] Back up the retained file versions exposed by Graph, including their

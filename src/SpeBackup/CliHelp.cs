@@ -34,6 +34,7 @@ internal static class CliHelp
         ["--restore-run"] = new("Run ID of a completed content restore for the exact checkpoint and target.", "RUN_ID"),
         ["--version-id"] = new("Historical version ID returned by list-file-versions.", "ID"),
         ["--identity-map"] = new("Absolute path to a private JSON user mapping file outside Git.", "FILE"),
+        ["--confirm-plan"] = new("Approval digest returned by the exact container grant preview. Requires --apply.", "SHA256"),
         ["--verify-target-identities"] = new("Check mapped users missing target grants using your Azure CLI login. Does not grant access.")
     };
 
@@ -89,6 +90,8 @@ internal static class CliHelp
         Add("inspect-container-access", $"Summarize archived container permissions without printing identities. {Point}", ["--container"], PointOptions);
         Add("compare-container-access", $"Compare archived and target roles using explicit identity mappings. Read-only. {Point}",
             ["--container", "--target-container", "--identity-map"], [..PointOptions, "--verify-target-identities"]);
+        Add("restore-container-access", $"Add explicitly approved, missing container grants. Does not replace or remove roles. {Point} {Preview}",
+            ["--container", "--target-container", "--identity-map"], [..PointOptions, "--apply", "--confirm-plan"]);
         Add("list-file-versions", $"List historical versions backed up for a file. {Point}", ["--container", "--path"], PointOptions);
         Add("seal", "Create an independent full monthly archive. Select exactly one of --checkpoint or --at.",
             ["--container"], ["--checkpoint", "--at"]);

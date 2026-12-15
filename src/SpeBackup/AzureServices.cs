@@ -61,6 +61,17 @@ internal sealed class AzureServices(Cloud cloud)
     public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct) =>
         new(http, cloud, await GraphCredentialAsync(role, ct), container);
 
+    public Guid TenantId => Guid.Parse(GuidValue("SPE_TENANT_ID"));
+
+    public Task<GraphDrive> AccessRecoveryDriveAsync(HttpClient http, string container, CancellationToken ct)
+    {
+        var accessApp = Guid.Parse(GuidValue("SPE_ACCESS_CLIENT_ID"));
+        foreach (var role in new[] { "BACKUP", "RESTORE", "PROVISION" })
+            if (Guid.TryParse(Environment.GetEnvironmentVariable($"SPE_{role}_CLIENT_ID"), out var other) && other == accessApp)
+                throw new ToolException("Use a separate SPE access recovery application for container grants.");
+        return DriveAsync(http, container, "ACCESS", ct);
+    }
+
     public GraphDrive OperatorDirectory(HttpClient http) =>
         new(http, cloud, new AzureCliCredential(new AzureCliCredentialOptions { TenantId = GuidValue("SPE_TENANT_ID") }), container: null);
 

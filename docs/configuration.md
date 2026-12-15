@@ -95,7 +95,8 @@ Enable only the options used for the corresponding role:
 
 These are container-type permissions, not Azure RBAC. Do not grant the
 backup app `writeContent`, or give either app `full` or membership-write
-permissions for these operations. Target provisioning uses a separate app.
+permissions for these operations. Target provisioning and container grant
+recovery each use a separate app.
 
 1. **Register the apps.** Set `$appSetup = @{ Cloud = $cloud; TenantId = $tenantId }`.
    Preview each command by omitting `-Apply`. Apply with an identity
@@ -190,6 +191,7 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 | `SPE_BACKUP_CLIENT_ID` / `SPE_BACKUP_SECRET_NAME` | Backup application ID and its Key Vault secret **name** |
 | `SPE_RESTORE_CLIENT_ID` / `SPE_RESTORE_SECRET_NAME` | Restore application ID and its Key Vault secret **name** |
 | `SPE_PROVISION_CLIENT_ID` / `SPE_PROVISION_SECRET_NAME` | Separate provisioning application ID and its Key Vault secret **name**, only for applied `create-target` |
+| `SPE_ACCESS_CLIENT_ID` / `SPE_ACCESS_SECRET_NAME` | Separate application ID and private Key Vault secret **name** for `restore-container-access` |
 | `SPE_SCRATCH_DIR` | Existing absolute path to worker-only encrypted scratch storage, outside Git |
 | `SPE_TRANSFER_CONCURRENCY` | Maximum files transferred concurrently (`1` to `8`, default `1`); can be set for each role in the worker's `environment` object |
 | `SPE_TRANSFER_MAX_BYTES` | Optional maximum sum of active file sizes in bytes, capped at the scratch volume capacity; defaults to that capacity |
@@ -437,6 +439,53 @@ apps directory-wide access. Each checked row gets a `targetIdentity` state
 such as `ActiveMember`, `Disabled`, `Guest` or `NotFound`. A missing match or
 failed lookup does not become an approved grant. The tool does not print
 object IDs or UPNs, invite users, or modify memberships.
+
+### Restore approved container grants
+
+Use the [application initialization script](../scripts/Initialize-SpeApplication.ps1)
+with `-Role Access` to configure a separate app. Like the backup and restore
+apps, it needs Graph application `FileStorageContainer.Selected` with admin
+consent. Its container-type permissions are `read`, `enumeratePermissions`,
+and `addPermissions`, not content, role-update, or role-delete permissions.
+Set `SPE_ACCESS_CLIENT_ID` and `SPE_ACCESS_SECRET_NAME` for an authorized host
+with access to the private vault, existing backup storage and restore audit
+storage. Do not give the scheduled Worker access to the membership-write
+credential. Use an operator Azure CLI login for directory checks in the
+selected cloud and `SPE_TENANT_ID`.
+
+Use an explicit approval map outside Git. Start with the comparison map,
+set `targetTenantId` to the consuming tenant ID, and keep only approved
+user pairs. Each `users` entry must include `approvedRole`: `Reader`,
+`Writer`, `Manager`, or `Owner`. It must equal that user's unambiguous
+direct grant in the archived report. `principalOwner`, groups, inherited
+permissions, guests, and disabled accounts are not added. The target must
+be active and the same container type recorded in the backup.
+
+```powershell
+$grant = @('restore-container-access', '--container', $source, '--checkpoint', $checkpoint,
+    '--target-container', $target, '--identity-map', $approvedMapFile)
+$preview = & $app @grant | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Grant preview failed.' }
+$preview
+
+# After reviewing each row against the private approval map:
+& $app @grant --apply --confirm-plan $preview.approvalDigest
+```
+
+By default the command previews only. Apply recomputes the plan and rejects
+a different digest. It rechecks active target users by Entra object ID
+before adding their current UPNs through Graph, uses the fail-on-conflict
+behavior, verifies the returned principals and roles, and reads back the
+container grants. Existing matching direct roles are left unchanged.
+Graph's documented UPN write is not atomic with the directory lookup.
+Keep UPN assignments and target grants unchanged during the operation.
+The CLI reports one-based mapping rows, not UPNs or object IDs.
+
+Grants apply to the entire container. Use an isolated test container to
+verify the behavior in the selected cloud before production use. Adds
+are not transactional across users; on failure, inspect the target and
+preview again instead of rerunning a stale plan. The CLI records separate
+grant recovery start and completion audits in protected state storage.
 
 ## Back up and restore file metadata
 

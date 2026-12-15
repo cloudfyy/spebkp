@@ -1058,6 +1058,172 @@ public sealed class GraphTests
         Assert.DoesNotContain(expected.ToString(), error.Message);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Container_grant_restore_requires_the_reviewed_plan_and_only_adds_verified_missing_users(bool changedPrincipal)
+    {
+        const string container = "b!source";
+        const string targetContainer = "b!fixture";
+        const string targetPath = "/v1.0/storage/fileStorage/containers/b%21fixture";
+        const string principal = "recovered@example.invalid";
+        var type = Guid.NewGuid();
+        var tenant = Guid.NewGuid();
+        var source = Guid.NewGuid();
+        var existingSource = Guid.NewGuid();
+        var destination = Guid.NewGuid();
+        var existingTarget = Guid.NewGuid();
+        var storage = new WorkflowTests.MemoryObjects();
+        var archive = new Archive(storage, Format.ScopeKey(container));
+        var report = new AccessAudit(JsonSerializer.SerializeToElement(new { id = container, containerTypeId = type }),
+            [UserGrant(source, "writer"), UserGrant(existingSource, "reader")]);
+        var point = await archive.CommitAsync(null, "root", "cursor", DateTimeOffset.UtcNow, true, 0, [], report, default);
+        var access = await archive.ReadContainerAccessAsync(new Selection(point.Id, null, null), default);
+        var approval = new ContainerIdentityMap(point.Id, container, targetContainer,
+            [new(source, destination, ContainerRole.Writer), new(existingSource, existingTarget, ContainerRole.Reader)], tenant);
+
+        var posts = 0;
+        using var targetHttp = Client(ActiveTarget, CurrentGrants, ActiveTarget, CurrentGrants,
+            request =>
+            {
+                AssertGraph(request, $"{targetPath}/permissions");
+                Assert.Equal(HttpMethod.Post, request.Method);
+                posts++;
+                using var body = JsonDocument.Parse(Assert.IsAssignableFrom<HttpContent>(request.Content).ReadAsStream());
+                Assert.Equal("writer", Assert.Single(body.RootElement.GetProperty("roles").EnumerateArray()).GetString());
+                Assert.Equal("fail", body.RootElement.GetProperty("@microsoft.graph.conflictBehavior").GetString());
+                Assert.Equal(principal, body.RootElement.GetProperty("grantedToV2").GetProperty("user").GetProperty("userPrincipalName").GetString());
+                return Json(UserGrant(destination, "writer").GetRawText(), HttpStatusCode.Created);
+            },
+            request =>
+            {
+                AssertGraph(request, $"{targetPath}/permissions");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json(JsonSerializer.Serialize(new { value = new[] { UserGrant(existingTarget, "reader"), UserGrant(destination, "writer") } }));
+            });
+        using var directoryHttp = Client(
+            request => User(request, principal),
+            request => User(request, changedPrincipal ? "different@example.invalid" : principal),
+            request => User(request, principal));
+        using var diagnostics = new StringWriter();
+        var restore = new ContainerAccessRestore(archive, Drive(targetHttp),
+            new GraphDrive(directoryHttp, Cloud.China, new FakeToken(), container: null), diagnostics);
+        var preview = await restore.RunAsync(access, approval, tenant, false, null, default);
+        Assert.False(preview.Applied);
+        Assert.Equal(0, posts);
+        Assert.Equal(new[] { new ContainerGrantPlanRow(1, ContainerRole.Writer, true), new ContainerGrantPlanRow(2, ContainerRole.Reader, false) }, preview.Users);
+        Assert.Empty(storage.Keys(Area.State, "restore-audit/"));
+        Assert.DoesNotContain(principal, JsonSerializer.Serialize(preview, Format.Json));
+        Assert.DoesNotContain(destination.ToString(), JsonSerializer.Serialize(preview, Format.Json));
+        if (changedPrincipal)
+        {
+            var stale = await Assert.ThrowsAsync<ToolException>(() =>
+                restore.RunAsync(access, approval, tenant, true, preview.ApprovalDigest, default));
+            Assert.Contains("plan changed", stale.Message);
+            Assert.Equal(0, posts);
+            Assert.Empty(storage.Keys(Area.State, "restore-audit/"));
+        }
+        else
+        {
+            var restored = await restore.RunAsync(access, approval, tenant, true, preview.ApprovalDigest, default);
+            Assert.Equal(1, restored.Added);
+            Assert.Equal(1, restored.AlreadyMatches);
+            Assert.Equal(1, posts);
+            var runId = Assert.IsType<string>(restored.RunId);
+            Assert.Contains(runId, diagnostics.ToString());
+            var audits = storage.Keys(Area.State, "restore-audit/").ToArray();
+            Assert.Equal(2, audits.Length);
+            Assert.Contains(audits, key => key.EndsWith($"access-{runId}-completed.json", StringComparison.Ordinal));
+            foreach (var key in audits)
+            {
+                await using var saved = Assert.IsType<BlobRead>(await storage.OpenAsync(Area.State, key, default));
+                using var reader = new StreamReader(saved.Content, leaveOpen: true);
+                var json = await reader.ReadToEndAsync();
+                Assert.DoesNotContain(principal, json);
+                Assert.DoesNotContain(destination.ToString(), json);
+            }
+        }
+
+        HttpResponseMessage ActiveTarget(HttpRequestMessage request)
+        {
+            AssertGraph(request, targetPath);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Json(JsonSerializer.Serialize(new { id = targetContainer, containerTypeId = type, status = "active" }));
+        }
+
+        HttpResponseMessage CurrentGrants(HttpRequestMessage request)
+        {
+            AssertGraph(request, $"{targetPath}/permissions");
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Json(JsonSerializer.Serialize(new { value = new[] { UserGrant(existingTarget, "reader") } }));
+        }
+
+        HttpResponseMessage User(HttpRequestMessage request, string upn)
+        {
+            AssertGraph(request, $"/v1.0/users/{destination:D}");
+            Assert.Equal("?$select=id,accountEnabled,userType,userPrincipalName", request.RequestUri?.Query);
+            return Json(JsonSerializer.Serialize(new { id = destination, accountEnabled = true, userType = "Member", userPrincipalName = upn }));
+        }
+    }
+
+    [Theory]
+    [InlineData("role", "does not match an unambiguous archived direct grant")]
+    [InlineData("tenant", "requires the target tenant")]
+    [InlineData("type", "active target of the backed-up container type")]
+    public async Task Container_grant_restore_checks_scope_and_does_not_apply_unarchived_roles(string mismatch, string reason)
+    {
+        var source = Guid.NewGuid();
+        var point = Format.NewId();
+        var type = Guid.NewGuid();
+        var tenant = Guid.NewGuid();
+        var access = new ArchivedContainerAccess(point, "b!source", [new(ContainerRole.Reader, source, true)], type);
+        var approval = new ContainerIdentityMap(point, "b!source", "b!fixture",
+            [new(source, Guid.NewGuid(), mismatch == "role" ? ContainerRole.Writer : ContainerRole.Reader)],
+            mismatch == "tenant" ? Guid.NewGuid() : tenant);
+        using var target = mismatch == "tenant" ? Client() : Client(
+            _ => Json(JsonSerializer.Serialize(new { id = "b!fixture", containerTypeId = mismatch == "type" ? Guid.NewGuid() : type, status = "active" })),
+            _ => Json("""{"value":[]}"""));
+        using var directory = Client();
+        var storage = new WorkflowTests.MemoryObjects();
+        var restore = new ContainerAccessRestore(new Archive(storage, Format.ScopeKey("b!source")), Drive(target),
+            new GraphDrive(directory, Cloud.China, new FakeToken(), container: null), TextWriter.Null);
+        var error = await Assert.ThrowsAsync<ToolException>(() => restore.RunAsync(access, approval, tenant, false, null, default));
+        Assert.Contains(reason, error.Message);
+        Assert.Empty(storage.Keys(Area.State, "restore-audit/"));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Conflict, "No existing role was replaced")]
+    [InlineData(HttpStatusCode.Created, "did not confirm the expected user and role")]
+    public async Task Add_container_grant_refuses_conflicts_and_unexpected_graph_recipients(HttpStatusCode status, string reason)
+    {
+        var id = Guid.NewGuid();
+        using var client = Client(request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            return Json(UserGrant(Guid.NewGuid(), "writer").GetRawText(), status);
+        });
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            Drive(client).AddContainerGrantAsync(id, "recovered@example.invalid", ContainerRole.Writer, default));
+        Assert.Contains(reason, error.Message);
+        Assert.DoesNotContain(id.ToString(), error.Message);
+    }
+
+    [Fact]
+    public void Container_grant_restore_requires_a_confirmation_digest_only_for_apply()
+    {
+        var path = Path.GetFullPath("access.local.json");
+        string[] command = ["restore-container-access", "--container", "b!source", "--checkpoint", "latest",
+            "--target-container", "b!fixture", "--identity-map", path];
+        var digest = Format.ScopeKey("sample approval");
+        Assert.False(Command.Parse(command).Apply);
+        Assert.Throws<ToolException>(() => Command.Parse([..command, "--apply"]));
+        Assert.Throws<ToolException>(() => Command.Parse([..command, "--confirm-plan", digest]));
+        var applied = Command.Parse([..command, "--apply", "--confirm-plan", digest]);
+        Assert.True(applied.Apply);
+        Assert.Equal(digest, applied.ConfirmPlan);
+    }
+
     private static JsonElement UserGrant(Guid id, string role) =>
         JsonSerializer.SerializeToElement(new { roles = new[] { role }, grantedToV2 = new { user = new { id } } });
 

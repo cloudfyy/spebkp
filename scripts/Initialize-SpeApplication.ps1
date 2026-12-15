@@ -2,7 +2,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Register')]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Backup', 'Restore')]
+    [ValidateSet('Backup', 'Restore', 'Access')]
     [string] $Role,
     [Parameter(Mandatory)]
     [guid] $TenantId,
@@ -50,10 +50,17 @@ $cloudSettings = if ($Cloud -eq 'china') {
 $prefix = "SPE_$($Role.ToUpperInvariant())"
 $permissionName = 'FileStorageContainer.Selected'
 $applicationPermissions = @('readContent')
-if ($Role -eq 'Restore') { $applicationPermissions += 'writeContent' }
-if ($IncludeContainerProperties -or $IncludeFileMetadata) { $applicationPermissions += 'read' }
-if ($IncludeContainerProperties -and $Role -eq 'Restore') { $applicationPermissions += 'write' }
-if ($IncludeAccess) { $applicationPermissions += 'enumeratePermissions' }
+if ($Role -eq 'Access') {
+    if ($IncludeContainerProperties -or $IncludeFileMetadata -or $IncludeAccess) {
+        throw 'Backup or restore options cannot be combined with the dedicated Access role.'
+    }
+    $applicationPermissions = @('read', 'enumeratePermissions', 'addPermissions')
+} else {
+    if ($Role -eq 'Restore') { $applicationPermissions += 'writeContent' }
+    if ($IncludeContainerProperties -or $IncludeFileMetadata) { $applicationPermissions += 'read' }
+    if ($IncludeContainerProperties -and $Role -eq 'Restore') { $applicationPermissions += 'write' }
+    if ($IncludeAccess) { $applicationPermissions += 'enumeratePermissions' }
+}
 $delegatedPermissions = @('none')
 
 if ($TenantId -eq [guid]::Empty -or ($phase -ne 'Register' -and $ApplicationId -eq [guid]::Empty)) {

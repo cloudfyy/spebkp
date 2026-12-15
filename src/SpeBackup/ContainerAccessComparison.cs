@@ -1,12 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Azure.Identity;
 
 namespace SpeBackup;
 
-internal sealed record ContainerUserMap(Guid SourceObjectId, Guid TargetObjectId);
+internal sealed record ContainerUserMap(Guid SourceObjectId, Guid TargetObjectId, ContainerRole? ApprovedRole = null);
 
-internal sealed record ContainerIdentityMap(string Checkpoint, string SourceContainer, string TargetContainer, ContainerUserMap[] Users)
+internal sealed record ContainerIdentityMap(
+    string Checkpoint, string SourceContainer, string TargetContainer, ContainerUserMap[] Users, Guid? TargetTenantId = null)
 {
     private static readonly JsonSerializerOptions MapJson = new(Format.Json)
     {
@@ -76,16 +76,7 @@ internal sealed record ContainerAccessComparison(
             var pair = map.Users[index];
             var match = Compare(index + 1, sourceUsers[pair.SourceObjectId].ToArray(), targetUsers[pair.TargetObjectId].ToArray());
             if (operatorDirectory is not null && match.Status == ContainerAccessMatchStatus.NotListedInTarget)
-            {
-                try
-                {
-                    match = match with { TargetIdentity = await operatorDirectory.ReadTargetUserStateAsync(pair.TargetObjectId, ct) };
-                }
-                catch (AuthenticationFailedException)
-                {
-                    throw new ToolException("Operator directory authentication failed. Check the Azure CLI sign-in for the selected cloud and target tenant.");
-                }
-            }
+                match = match with { TargetIdentity = await operatorDirectory.ReadTargetUserStateAsync(pair.TargetObjectId, ct) };
             matches[index] = match;
         }
         var mapped = map.Users.Select(pair => pair.SourceObjectId).ToHashSet();
@@ -98,7 +89,7 @@ internal sealed record ContainerAccessComparison(
         var desired = SingleDirectRole(source);
         var observed = SingleDirectRole(target);
         var status = source.Length == 0 ? ContainerAccessMatchStatus.SourceNotListed :
-            desired is null or ContainerRole.PrincipalOwner ? ContainerAccessMatchStatus.UnsupportedSource :
+            !ContainerPermission.IsRestorableRole(desired) ? ContainerAccessMatchStatus.UnsupportedSource :
             target.Length == 0 ? ContainerAccessMatchStatus.NotListedInTarget :
             observed == desired ? ContainerAccessMatchStatus.AlreadyMatches : ContainerAccessMatchStatus.TargetRoleConflict;
         return new ContainerAccessMatch(row, desired, observed, status);

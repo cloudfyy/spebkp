@@ -6,6 +6,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Azure.Core;
+using Azure.Identity;
 
 namespace SpeBackup;
 
@@ -398,27 +399,76 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     public Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct) =>
         ReadCollectionAsync($"{storage}/permissions", "read container-scoped permissions", ct);
 
-    public async Task<TargetUserState> ReadTargetUserStateAsync(Guid id, CancellationToken ct)
+    public async Task<Guid> ReadAccessTargetTypeAsync(CancellationToken ct)
+    {
+        var resource = await GetObjectAsync($"{storage}?$select=id,containerTypeId,status", "verify the target container", ct);
+        if (RequiredId(resource) != ContainerId || Text(resource, "status") != "active" ||
+            !Guid.TryParseExact(Text(resource, "containerTypeId"), "D", out var type) || type == Guid.Empty)
+            throw new ToolException("Grant recovery requires an existing active target of the backed-up container type.");
+        return type;
+    }
+
+    public async Task<TargetUserState> ReadTargetUserStateAsync(Guid id, CancellationToken ct) =>
+        (await ReadDirectoryUserAsync(id, includePrincipalName: false, ct)).State;
+
+    public async Task<string> ReadActiveTargetPrincipalNameAsync(Guid id, CancellationToken ct)
+    {
+        var (state, user) = await ReadDirectoryUserAsync(id, includePrincipalName: true, ct);
+        if (state != TargetUserState.ActiveMember)
+            throw new ToolException($"An approved target identity is not an active Entra member ({state}).");
+        if (Text(user, "userPrincipalName") is not { } principal || !principal.Contains('@') || principal.Any(char.IsWhiteSpace))
+            throw new ToolException("Graph did not return a usable UPN for the approved target member.");
+        return principal;
+    }
+
+    private async Task<(TargetUserState State, JsonElement User)> ReadDirectoryUserAsync(
+        Guid id, bool includePrincipalName, CancellationToken ct)
     {
         if (id == Guid.Empty)
             throw new ToolException("A target directory lookup requires a nonempty Entra user ID.");
-        using var response = await SendGraphAsync(HttpMethod.Get, Endpoint($"users/{id:D}?$select=id,accountEnabled,userType"), ct);
-        if (response.StatusCode == HttpStatusCode.NotFound)
-            return TargetUserState.NotFound;
-        Require(response, "verify a mapped target directory user", HttpStatusCode.OK);
-        var user = await ReadObjectAsync(response, ct);
-        var enabled = Property(user, "accountEnabled");
-        if (!Guid.TryParseExact(Text(user, "id"), "D", out var returned) || returned != id ||
-            enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || Text(user, "userType") is not { } userType)
-            throw new ToolException("Graph did not return verifiable identity, account status and user type for the mapped target user.");
-        if (!enabled.GetBoolean())
-            return TargetUserState.Disabled;
-        return userType switch
+        var fields = includePrincipalName ? "id,accountEnabled,userType,userPrincipalName" : "id,accountEnabled,userType";
+        try
         {
-            "Member" => TargetUserState.ActiveMember,
-            "Guest" => TargetUserState.Guest,
-            _ => TargetUserState.UnsupportedUserType
-        };
+            using var response = await SendGraphAsync(HttpMethod.Get, Endpoint($"users/{id:D}?$select={fields}"), ct);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return (TargetUserState.NotFound, default);
+            Require(response, "verify a mapped target directory user", HttpStatusCode.OK);
+            var user = await ReadObjectAsync(response, ct);
+            var enabled = Property(user, "accountEnabled");
+            if (!Guid.TryParseExact(Text(user, "id"), "D", out var returned) || returned != id ||
+                enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || Text(user, "userType") is not { } userType)
+                throw new ToolException("Graph did not return verifiable identity, account status and user type for the mapped target user.");
+            var state = !enabled.GetBoolean() ? TargetUserState.Disabled : userType switch
+            {
+                "Member" => TargetUserState.ActiveMember,
+                "Guest" => TargetUserState.Guest,
+                _ => TargetUserState.UnsupportedUserType
+            };
+            return (state, user);
+        }
+        catch (AuthenticationFailedException)
+        {
+            throw new ToolException("Operator directory authentication failed. Check the Azure CLI sign-in for the selected cloud and target tenant.");
+        }
+    }
+
+    public async Task AddContainerGrantAsync(Guid userId, string principal, ContainerRole role, CancellationToken ct)
+    {
+        if (userId == Guid.Empty || !ContainerPermission.IsRestorableRole(role))
+            throw new ToolException("A container grant requires a validated user and an ordinary container role.");
+        using var response = await SendGraphAsync(HttpMethod.Post, Endpoint($"{storage}/permissions"), ct,
+            () => JsonContent.Create(new Dictionary<string, object>
+            {
+                ["roles"] = new[] { role.ToString().ToLowerInvariant() },
+                ["grantedToV2"] = new { user = new { userPrincipalName = principal } },
+                ["@microsoft.graph.conflictBehavior"] = "fail"
+            }));
+        if (response.StatusCode == HttpStatusCode.Conflict)
+            throw new ToolException("Graph reported a target role conflict (HTTP 409). No existing role was replaced. Review the target before retrying.");
+        Require(response, "add the approved container grant; review the target before retrying", HttpStatusCode.Created);
+        var granted = ContainerPermission.Read(await ReadObjectAsync(response, ct));
+        if (!granted.DirectUser || granted.UserId != userId || granted.Role != role)
+            throw new ToolException("Graph did not confirm the expected user and role. Inspect the target grants before continuing.");
     }
 
     private async Task<IReadOnlyList<JsonElement>> ReadCollectionAsync(string path, string operation, CancellationToken ct)

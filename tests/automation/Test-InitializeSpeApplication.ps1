@@ -135,6 +135,10 @@ $preview = & $script @grant
 Assert-Test (-not $preview.Applied -and ($preview.ApplicationPermissions -join ',') -eq 'readContent,writeContent,read,write,enumeratePermissions' -and
     ($preview.DelegatedPermissions -join ',') -eq 'none' -and $fixture.az.Count -eq 0 -and $fixture.requests.Count -eq 0) `
     'A preview contacted the cloud or did not use least-privilege app-only permissions.'
+$access = & $script -TenantId $tenant -Role Access -ApplicationId $app -ContainerTypeRegistrationId $registrationId -OwningApplicationId $owner
+Assert-Test (-not $access.Applied -and ($access.ApplicationPermissions -join ',') -eq 'read,enumeratePermissions,addPermissions' -and
+    ($access.DelegatedPermissions -join ',') -eq 'none' -and $fixture.az.Count -eq 0 -and $fixture.requests.Count -eq 0) `
+    'The dedicated access app preview grants permissions beyond additive membership recovery.'
 
 $apps = & $script @backup -Apply
 Assert-Test ($apps.Applied -and $apps.SPE_BACKUP_CLIENT_ID -eq "$app" -and $fixture.requests.Count -eq 0 -and

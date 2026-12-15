@@ -120,11 +120,12 @@ public sealed class WorkflowTests : IDisposable
     public async Task Container_identity_map_is_strict_json_and_must_be_outside_git()
     {
         var map = new ContainerIdentityMap(Format.NewId(), "b!source", "b!target",
-            [new ContainerUserMap(Guid.NewGuid(), Guid.NewGuid())]);
+            [new ContainerUserMap(Guid.NewGuid(), Guid.NewGuid(), ContainerRole.Reader)], Guid.NewGuid());
         var path = Path.Combine(scratchDirectory.FullName, "access.local.json");
         await System.IO.File.WriteAllTextAsync(path, JsonSerializer.Serialize(map, Format.Json));
         var loaded = await ContainerIdentityMap.ReadAsync(path, default);
         Assert.Equal(map.Checkpoint, loaded.Checkpoint);
+        Assert.Equal(map.TargetTenantId, loaded.TargetTenantId);
         Assert.Equal(Assert.Single(map.Users), Assert.Single(loaded.Users));
 
         await System.IO.File.WriteAllTextAsync(path, """{"checkpoint":"first","checkpoint":"not-disclosed"}""");
@@ -892,7 +893,7 @@ public sealed class WorkflowTests : IDisposable
             Task.FromResult(Format.Hash(SHA256.HashData(Encoding.UTF8.GetBytes(Files[items.Single(item => item.Value.Id == itemId).Key]))));
     }
 
-    private sealed class MemoryObjects : IObjectStore
+    internal sealed class MemoryObjects : IObjectStore
     {
         private readonly ConcurrentDictionary<(Area Area, string Key), (byte[] Bytes, string ETag)> items = [];
         public bool RejectNextHeadWrite { get; set; }

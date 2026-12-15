@@ -84,6 +84,15 @@ try
             var operatorDirectory = command.VerifyTargetIdentities ? services.OperatorDirectory(http) : null;
             result = await ContainerAccessComparison.CompareAsync(archivedAccess, accessTarget, identityMap, ct, operatorDirectory);
             break;
+        case "restore-container-access":
+            var grantMapPath = command.IdentityMapPath ?? throw new ToolException("Grant recovery requires --identity-map.");
+            var grantTargetId = command.Target ?? throw new ToolException("Grant recovery requires --target-container.");
+            var grantApproval = await ContainerIdentityMap.ReadAsync(grantMapPath, ct);
+            var grantSource = await archive.ReadContainerAccessAsync(command.Point, ct);
+            var grantTarget = await services.AccessRecoveryDriveAsync(http, grantTargetId, ct);
+            result = await new ContainerAccessRestore(archive, grantTarget, services.OperatorDirectory(http), Console.Error)
+                .RunAsync(grantSource, grantApproval, services.TenantId, command.Apply, command.ConfirmPlan, ct);
+            break;
         case "list-file-versions":
             var historyPath = command.Path ?? throw new ToolException("Listing file versions requires --path.");
             var historyPoint = await archive.ReadSnapshotAsync(command.Point, ct);
@@ -212,7 +221,7 @@ internal sealed record Command(
     bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId,
     TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false, bool CaptureFileMetadata = false,
     string? RestoreRunId = null, bool CaptureFileVersions = false, string? VersionId = null, string? IdentityMapPath = null,
-    bool VerifyTargetIdentities = false)
+    bool VerifyTargetIdentities = false, string? ConfirmPlan = null)
 {
     public static Command Parse(string[] args)
     {
@@ -246,14 +255,15 @@ internal sealed record Command(
         if (container is null || !Format.IsContainer(container))
             throw new ToolException("--container requires a SharePoint Embedded container ID beginning with b!.");
         var target = options.GetValueOrDefault("--target-container");
-        if (args[0] is "restore" or "restore-container-properties" or "restore-file-metadata" or "restore-file-version" or "compare-container-access" &&
+        if (args[0] is "restore" or "restore-container-properties" or "restore-file-metadata" or "restore-file-version" or
+            "compare-container-access" or "restore-container-access" &&
             !Format.IsContainer(target))
             throw new ToolException("--target-container requires an existing SPE container ID beginning with b!.");
 
         var checkpoint = options.GetValueOrDefault("--checkpoint");
         var month = options.GetValueOrDefault("--month");
         var at = options.GetValueOrDefault("--at");
-        if (args[0] is "verify" or "inspect-container-access" or "compare-container-access" or "list-file-versions" or "seal" or "restore" or
+        if (args[0] is "verify" or "inspect-container-access" or "compare-container-access" or "restore-container-access" or "list-file-versions" or "seal" or "restore" or
             "restore-container-properties" or "restore-file-metadata" or "restore-file-version" &&
             new[] { checkpoint, month, at }.Count(s => s is not null) != 1)
             throw new ToolException("Choose exactly one supported point selector: --checkpoint, --month, or --at.");
@@ -295,13 +305,17 @@ internal sealed record Command(
         if (args[0] == "restore-file-metadata" && !Format.IsCheckpoint(restoreRun))
             throw new ToolException("--restore-run requires the run ID of a completed file restore.");
         var identityMapPath = options.GetValueOrDefault("--identity-map");
-        if (args[0] == "compare-container-access" && (identityMapPath is null || !System.IO.Path.IsPathFullyQualified(identityMapPath)))
+        if (args[0] is "compare-container-access" or "restore-container-access" &&
+            (identityMapPath is null || !System.IO.Path.IsPathFullyQualified(identityMapPath)))
             throw new ToolException("--identity-map must be an absolute path on protected storage.");
+        var confirmation = options.GetValueOrDefault("--confirm-plan");
+        if (args[0] == "restore-container-access" && (apply ? !Format.IsHash(confirmation) : confirmation is not null))
+            throw new ToolException("Use --confirm-plan with the preview's approval digest only when applying container grants.");
         return new Command(args[0], container, target, new Selection(checkpoint, month, instant),
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
             path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"),
             CaptureFileMetadata: options.ContainsKey("--capture-file-metadata"), RestoreRunId: restoreRun,
             CaptureFileVersions: options.ContainsKey("--capture-file-versions"), VersionId: versionId, IdentityMapPath: identityMapPath,
-            VerifyTargetIdentities: options.ContainsKey("--verify-target-identities"));
+            VerifyTargetIdentities: options.ContainsKey("--verify-target-identities"), ConfirmPlan: confirmation);
     }
 }
