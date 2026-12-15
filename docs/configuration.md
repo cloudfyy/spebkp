@@ -143,9 +143,9 @@ lock is in the same `scratch` directory.
    Set `backup.containers` to an array of existing source SPE IDs. Optionally
    set `backup.captureAccess` for the access audit,
    `backup.captureContainerProperties` for restorable container properties,
-   or `backup.captureFileMetadata` for per-file metadata. These switches are
-   independent, are boolean, and default to `false`. Include secret names,
-   not values.
+   `backup.captureFileMetadata` for per-file metadata, or
+   `backup.captureFileVersions` for retained versions. These switches are
+   independent, are boolean, and default to `false`. Include secret names, not values.
 6. With no jobs running, run the installer as shown in the
    [README](../README.md#deploy). It restricts access to
    `/etc/spe-backup/worker.json` and the scratch and log directories. When
@@ -352,6 +352,43 @@ with your app in the selected cloud, including that the SPE fields endpoint
 returns HTTP 412 for a stale `If-Match` ETag. Offline tests mock this behavior;
 they do not certify live Graph compatibility in Azure China or Global.
 
+## Back up retained file versions
+
+Historical versions are off by default. To include them, run:
+
+```powershell
+& $app backup --container $source --capture-file-versions
+& $app verify --container $source --checkpoint $checkpoint
+```
+
+For scheduled backups, set `backup.captureFileVersions` to `true`
+(`-CaptureFileVersions` when calling the schedule script directly). The
+backup app uses the existing SPE content read permission. Each opted-in
+checkpoint queries every live file, including unchanged files, and copies
+the historical version bytes Graph still exposes. Current file bytes stay
+in the existing manifest and are not downloaded through the versions API.
+
+The private report under `spe-archive/file-versions/` stores source version
+IDs, sizes, available timestamps and authors, and content SHA-256 references.
+It preserves Graph's newest-to-oldest order for previous versions and does
+not store temporary download URLs. `list` reports `hasFileVersions`; `verify`
+validates the report and the referenced bytes. Its unique object and byte
+totals include both current and historical content. A monthly seal retains
+the captured history even without the live catalog.
+
+All retained historical bytes are read on each opted-in run; identical bytes
+reuse archive objects. The existing per-run transfer concurrency and scratch
+limits apply, and ranged downloads can resume where Graph supplies them.
+Test the added traffic and time before enabling this on a schedule. If a
+nonempty Graph version list cannot be matched to the current version, or a
+listed version cannot be copied, the checkpoint is not published. Test
+the selected cloud and backup app against a disposable SPE container before
+relying on version capture.
+
+This feature archives historical versions; it does not replay a SharePoint
+version chain in a recovery container. Regular `restore` still restores
+only the checkpoint's current file content.
+
 ## Manual backup and restore
 
 Set `$app` to the published `SpeBackup` executable (`SpeBackup.exe` on
@@ -484,8 +521,8 @@ from restore audits and optional Log Analytics diagnostic settings.
 Storage public access and shared-key authorization are disabled. The account
 has versioning and 30-day Blob/container soft delete. State holds cursors,
 catalogs and restore audit records; archive holds manifests, SHA-256 objects,
-access reports, container properties, file metadata reports and monthly
-records. Treat both as sensitive.
+access reports, container properties, file metadata and historical version
+reports, and monthly records. Treat both as sensitive.
 
 The archive's time-based immutability policy is created **unlocked**. Verify
 retention and privileged operations in a test deployment before an authorized

@@ -91,16 +91,19 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         await ReadMatchingSourceAsync(item, includeDownloadUrl: false, ct);
     }
 
-    public async Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct)
+    public Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct) =>
+        OpenGraphRangesAsync($"spe/{cloud.Graph.IdnHost}/{container}/{item.Id}", SourceVersion(item), item.Size,
+            (includeDownloadUrl, token) => ReadMatchingSourceAsync(item, includeDownloadUrl, token), ct);
+
+    private async Task<RangeSource> OpenGraphRangesAsync(string key, string version, long size,
+        Func<bool, CancellationToken, Task<JsonElement>> readMatching, CancellationToken ct)
     {
-        var version = SourceVersion(item);
         var download = await ReadDownloadUrlAsync(ct);
-        return new RangeSource($"spe/{cloud.Graph.IdnHost}/{container}/{item.Id}", version, item.Size, ReadAsync,
-            async token => { await ReadMatchingSourceAsync(item, includeDownloadUrl: false, token); });
+        return new RangeSource(key, version, size, ReadAsync, async token => { await readMatching(false, token); });
 
         async Task<Uri> ReadDownloadUrlAsync(CancellationToken token)
         {
-            var metadata = await ReadMatchingSourceAsync(item, includeDownloadUrl: true, token);
+            var metadata = await readMatching(true, token);
             if (Text(metadata, "@microsoft.graph.downloadUrl") is not { } link)
                 throw new RangeDownloadUnavailableException();
             return Uri.TryCreate(link, UriKind.Absolute, out var url)
@@ -130,7 +133,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
                 throw new RangeDownloadUnavailableException();
             Require(response, "download a source file byte range", HttpStatusCode.PartialContent);
             await using var body = await response.Content.ReadAsStreamAsync(token);
-            await RangeSource.ReadBodyAsync(body, response.Content.Headers.ContentRange, offset, buffer, item.Size, token);
+            await RangeSource.ReadBodyAsync(body, response.Content.Headers.ContentRange, offset, buffer, size, token);
         }
     }
 
@@ -146,6 +149,73 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         var unchanged = item.ETag is not null ? Text(metadata, "eTag") == item.ETag : Text(metadata, "cTag") == item.CTag;
         if (RequiredId(metadata) != item.Id || !unchanged || Number(metadata, "size") != item.Size)
             throw new ToolException("A source file changed while it was being copied. Retry without advancing the checkpoint.");
+        return metadata;
+    }
+
+    public async Task<SourceFileVersions> ReadFileVersionsAsync(Entry item, CancellationToken ct)
+    {
+        SourceVersion(item);
+        await ReadMatchingSourceAsync(item, includeDownloadUrl: false, ct);
+        var values = await ReadCollectionAsync(VersionsPath(item.Id), "list the source file versions", ct);
+        if (values.Count == 0)
+            return new SourceFileVersions(null, []);
+
+        var current = await ReadCurrentVersionAsync(item, ct);
+        var versions = values.Select(ReadFileVersion).ToArray();
+        if (versions[0].Id != current.Id || versions[0].Size != current.Size ||
+            versions.Select(version => version.Id).Distinct(StringComparer.Ordinal).Count() != versions.Length)
+            throw new ToolException("Could not align the Graph version list with the current source version. No checkpoint was published.");
+        return new SourceFileVersions(current.Id, versions[1..]);
+    }
+
+    public async Task RecheckFileVersionsAsync(Entry item, string? currentVersionId, CancellationToken ct)
+    {
+        if (currentVersionId is not null && (await ReadCurrentVersionAsync(item, ct)).Id != currentVersionId)
+            throw new ToolException("The current file version changed while capturing history. Retry without advancing the checkpoint.");
+        await ReadMatchingSourceAsync(item, includeDownloadUrl: false, ct);
+    }
+
+    public async Task CopyFileVersionAsync(string itemId, FileVersion version, Stream destination, CancellationToken ct)
+    {
+        using (var response = await OpenContentAsync($"{VersionPath(itemId, version.Id)}/content", ct))
+        {
+            await using var body = await response.Content.ReadAsStreamAsync(ct);
+            await RangeSource.CopyWholeBodyAsync(body, destination, version.Size, ct);
+        }
+        await ReadMatchingFileVersionAsync(itemId, version, ct);
+    }
+
+    public Task<RangeSource> OpenFileVersionRangesAsync(string itemId, FileVersion version, CancellationToken ct) =>
+        OpenGraphRangesAsync($"spe-version/{cloud.Graph.IdnHost}/{ContainerId}/{itemId}/{version.Id}",
+            $"{version.Id}/{version.ModifiedAt:O}", version.Size, (_, token) => ReadMatchingFileVersionAsync(itemId, version, token), ct);
+
+    private string VersionsPath(string itemId) => $"{drive}/items/{Segment(itemId)}/versions";
+    private string VersionPath(string itemId, string versionId) =>
+        FileVersion.IsVersionId(versionId) ? $"{VersionsPath(itemId)}/{Segment(versionId)}" :
+        throw new ToolException("Graph returned an invalid historical version ID.");
+
+    private async Task<FileVersion> ReadCurrentVersionAsync(Entry item, CancellationToken ct)
+    {
+        var current = ReadFileVersion(await GetObjectAsync($"{VersionsPath(item.Id)}/current", "read the current file version", ct));
+        if (current.Size != item.Size)
+            throw new ToolException("The current file version no longer matches the checkpoint candidate.");
+        return current;
+    }
+
+    private static FileVersion ReadFileVersion(JsonElement record)
+    {
+        if (Text(record, "id") is not { } id || !FileVersion.IsVersionId(id))
+            throw new ToolException("Graph returned an invalid file version ID.");
+        return new FileVersion(id, Number(record, "size"), MetadataTime(record, "lastModifiedDateTime"),
+            MetadataIdentity(record, "lastModifiedBy"));
+    }
+
+    private async Task<JsonElement> ReadMatchingFileVersionAsync(string itemId, FileVersion version, CancellationToken ct)
+    {
+        var metadata = await GetObjectAsync(VersionPath(itemId, version.Id), "recheck the historical source version", ct);
+        if (Text(metadata, "id") != version.Id || Number(metadata, "size") != version.Size ||
+            MetadataTime(metadata, "lastModifiedDateTime") != version.ModifiedAt)
+            throw new ToolException("A historical version changed during backup. No checkpoint was published.");
         return metadata;
     }
 
@@ -215,7 +285,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
 
     public async Task<Dictionary<string, JsonElement>> ReadColumnDefinitionsAsync(CancellationToken ct)
     {
-        var columns = await ReadContainerCollectionAsync("columns", "read container columns", ct);
+        var columns = await ReadCollectionAsync($"{storage}/columns", "read container columns", ct);
         var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var column in columns)
@@ -316,12 +386,11 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     }
 
     private Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct) =>
-        ReadContainerCollectionAsync("permissions", "read container-scoped permissions", ct);
+        ReadCollectionAsync($"{storage}/permissions", "read container-scoped permissions", ct);
 
-    private async Task<IReadOnlyList<JsonElement>> ReadContainerCollectionAsync(
-        string collection, string operation, CancellationToken ct)
+    private async Task<IReadOnlyList<JsonElement>> ReadCollectionAsync(string path, string operation, CancellationToken ct)
     {
-        var url = Endpoint($"{storage}/{collection}");
+        var url = Endpoint(path);
         var seen = new HashSet<Uri>();
         var values = new List<JsonElement>();
         while (seen.Add(url))
@@ -333,10 +402,10 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             if (Property(page, "@odata.nextLink").ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
                 return values;
             var link = Text(page, "@odata.nextLink")
-                ?? throw new ToolException("Graph returned an invalid container collection page link.");
+                ?? throw new ToolException($"Graph returned an invalid page link while attempting to {operation}.");
             url = GraphLink(link);
         }
-        throw new ToolException("Graph returned a repeated container collection page link.");
+        throw new ToolException($"Graph returned a repeated page link while attempting to {operation}.");
     }
 
     public async Task<bool> IsVersioningEnabledAsync(CancellationToken ct)
@@ -491,9 +560,12 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return offset;
     }
 
-    private async Task<HttpResponseMessage> OpenFileAsync(string id, CancellationToken ct)
+    private Task<HttpResponseMessage> OpenFileAsync(string id, CancellationToken ct) =>
+        OpenContentAsync($"{drive}/items/{Segment(id)}/content", ct);
+
+    private async Task<HttpResponseMessage> OpenContentAsync(string path, CancellationToken ct)
     {
-        var response = await SendGraphAsync(HttpMethod.Get, Endpoint($"{drive}/items/{Segment(id)}/content"), ct);
+        var response = await SendGraphAsync(HttpMethod.Get, Endpoint(path), ct);
         response = await FollowDownloadRedirectsAsync(response, range: null, ct);
         if (response.StatusCode == HttpStatusCode.OK)
             return response;

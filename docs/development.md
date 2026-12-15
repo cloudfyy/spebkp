@@ -101,8 +101,8 @@ staged diff privately before committing.
 
 Restore points capture observed current file bytes, folder structure, size,
 ETags, and last-modified metadata, not a transactional snapshot of a live
-drive. The tool does not copy native SharePoint version history, item-level
-permissions, sharing links, or sensitivity labels. File restore does not
+drive. File restore does not rebuild native SharePoint version chains,
+reapply item-level permissions, sharing links, or sensitivity labels, or
 create containers or change their settings. Use the separate opt-in
 [target provisioning command](./configuration.md#create-a-recovery-target)
 or provide an existing authorized target. An opt-in
@@ -112,6 +112,8 @@ handles supported metadata separately, without replaying access grants.
 is also opt-in. It keeps original system-managed authors and times for
 audit and reapplies supported custom column values only to verified restored
 files.
+[Historical version capture](./configuration.md#back-up-retained-file-versions)
+can archive previous file bytes but does not change content restore.
 
 Sensitivity-labeled files can restrict app-only writes. After process failure,
 backup resumes from the last committed checkpoint, not a saved Graph page.
@@ -129,6 +131,26 @@ Public API references: [SPE file management](https://learn.microsoft.com/en-us/s
 [national cloud endpoints](https://learn.microsoft.com/en-us/graph/deployments),
 [delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0),
 and [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0).
+
+### Version history recovery constraints
+
+Microsoft documents Graph v1.0 support in China and Global for
+[listing file versions](https://learn.microsoft.com/en-us/graph/api/driveitem-list-versions?view=graph-rest-1.0),
+[reading current version metadata](https://learn.microsoft.com/en-us/graph/api/driveitemversion-get?view=graph-rest-1.0)
+and [downloading historical bytes](https://learn.microsoft.com/en-us/graph/api/driveitemversion-get-contents?view=graph-rest-1.0).
+The historical content endpoint cannot download the current version. When the
+list is nonempty, backup checks its first version against `versions/current`
+before copying the other versions, and rechecks the current source before
+committing. This behavior is tested offline; validate it with the configured
+SPE app in the selected cloud.
+
+[Graph `restoreVersion`](https://learn.microsoft.com/en-us/graph/api/driveitemversion-restoreversion?view=graph-rest-1.0)
+turns a version already on the **same item** into a new current version.
+It is not a version-import API. Even if sequential uploads create a new
+version chain, that does not reproduce original version IDs, authors, or
+timestamps. Keep those values as audit evidence and validate target
+versioning and retention before considering replay. The existing
+`--conflict version` option is not a historical replay.
 
 ### Permission recovery constraints
 
@@ -198,8 +220,10 @@ policy in a test container for the selected cloud.
 - [ ] Capture the required container-level owner, manager, writer, and reader
       assignments. Restore grants only after validating identity mappings and
       receiving explicit approval.
-- [ ] Back up native SharePoint file version history, including intermediate
-      versions, and restore versions in order where supported.
+- [x] Back up the retained file versions exposed by Graph, including their
+      bytes and available metadata.
+- [ ] Replay archived versions in a new target history where supported,
+      without claiming the original version IDs, authors or times are restored.
 - [x] Capture creation and modification authors and times, and custom column
       values. Restore supported writable fields; retain system-managed values
       for audit.

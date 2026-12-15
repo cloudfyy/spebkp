@@ -10,6 +10,7 @@ param(
     [switch] $CaptureAccess,
     [switch] $CaptureContainerProperties,
     [switch] $CaptureFileMetadata,
+    [switch] $CaptureFileVersions,
     [switch] $SealPreviousUtcMonth
 )
 
@@ -48,6 +49,7 @@ foreach ($id in $ContainerId) {
     if ($CaptureAccess) { $backupArgs += '--capture-access' }
     if ($CaptureContainerProperties) { $backupArgs += '--capture-container-properties' }
     if ($CaptureFileMetadata) { $backupArgs += '--capture-file-metadata' }
+    if ($CaptureFileVersions) { $backupArgs += '--capture-file-versions' }
 
     $json = & $app @backupArgs
     if ($LASTEXITCODE -ne 0) { throw "SPE backup failed (exit $LASTEXITCODE)." }

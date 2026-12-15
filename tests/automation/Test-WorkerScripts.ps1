@@ -112,16 +112,18 @@ try {
     Assert-Test ($fixtureState.calls.Count -eq 2 -and $fixtureState.calls[0].Arguments[0] -eq 'backup' -and
         '--daily' -in $fixtureState.calls[0].Arguments -and '--capture-container-properties' -in $fixtureState.calls[0].Arguments -and
         '--capture-access' -notin $fixtureState.calls[0].Arguments -and '--capture-file-metadata' -notin $fixtureState.calls[0].Arguments -and
-        $fixtureState.calls[1].Arguments[0] -eq 'verify') `
-        'The daily backup and verification did not respect opt-in metadata capture.'
+        '--capture-file-versions' -notin $fixtureState.calls[0].Arguments -and $fixtureState.calls[1].Arguments[0] -eq 'verify') `
+        'The daily backup and verification did not respect opt-in metadata and version capture.'
 
     $workerConfig.backup.captureFileMetadata = $true
+    $workerConfig.backup.captureFileVersions = $true
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
     $fixtureState.calls.Clear()
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Hourly -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
     Assert-Test ($fixtureState.calls.Count -eq 1 -and $fixtureState.calls[0].Arguments[0] -eq 'backup' -and
-        '--capture-file-metadata' -in $fixtureState.calls[0].Arguments -and '--capture-access' -notin $fixtureState.calls[0].Arguments) `
-        'The hourly backup did not dispatch with opt-in file metadata capture.'
+        '--capture-file-metadata' -in $fixtureState.calls[0].Arguments -and '--capture-file-versions' -in $fixtureState.calls[0].Arguments -and
+        '--capture-access' -notin $fixtureState.calls[0].Arguments) `
+        'The hourly backup did not dispatch with opt-in file metadata and version capture.'
 
     $workerConfig.backup.captureFileMetadata = 'true'
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config

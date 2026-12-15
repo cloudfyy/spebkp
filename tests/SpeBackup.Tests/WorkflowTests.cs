@@ -537,6 +537,80 @@ public sealed class WorkflowTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task File_version_capture_archives_unchanged_files_and_retains_history_in_a_seal()
+    {
+        var storage = new MemoryObjects();
+        var archive = new Archive(storage, Format.ScopeKey("b!source"));
+        var source = new FakeSource
+        {
+            FileVersions = entry => entry.Id == "one"
+                ? new("3.0", [new("2.0", 1, null, null), new("1.0", 1, null, null)]) : new(null, []),
+            VersionBytes = version => version.Id == "2.0" ? "b"u8.ToArray() : "a"u8.ToArray()
+        };
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
+        source.Set("first", File("one", "root", "One", "c"), File("two", "root", "Two", "a"));
+        var baseline = await backup.RunAsync(false, false, false, default);
+        Assert.Null(baseline.FileVersionsId);
+
+        source.Set("next");
+        var point = await backup.RunAsync(false, false, false, default, captureFileVersions: true);
+        Assert.False(point.Full);
+        Assert.Equal(2, source.Copies);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        var report = await archive.ReadFileVersionsAsync(snapshot, default);
+        Assert.Equal("3.0", report.Files["one"].CurrentVersionId);
+        Assert.Equal(snapshot.Entries["one"].Sha256, report.Files["one"].CurrentSha256);
+        Assert.Equal(new[] { "2.0", "1.0" }, report.Files["one"].PreviousVersions.Select(version => version.Id));
+        Assert.Empty(report.Files["two"].PreviousVersions);
+        var verified = await archive.VerifyAsync(snapshot, default);
+        Assert.Equal(new VerifyResult(2, 3, 3, false, FileVersionsVerified: true, HistoricalVersions: 2), verified);
+
+        source.Set("last");
+        var uncaptured = await backup.RunAsync(false, false, false, default);
+        Assert.Null(uncaptured.FileVersionsId);
+        var latest = await archive.ReadSnapshotAsync(new Selection("latest", null, null), default);
+        await Assert.ThrowsAsync<ToolException>(() => archive.ReadFileVersionsAsync(latest, default));
+
+        var monthly = await archive.SealAsync(snapshot, default);
+        storage.DropState();
+        var sealedPoint = await archive.ReadSnapshotAsync(new Selection(null, monthly.Point.CapturedAt.ToString("yyyy-MM"), null), default);
+        Assert.Equal(verified, await archive.VerifyAsync(sealedPoint, default));
+        var historicalHash = Format.Hash(SHA256.HashData("b"u8));
+        storage.Replace(Area.Archive, $"content/{historicalHash[..2]}/{historicalHash}", "x"u8.ToArray());
+        var error = await Assert.ThrowsAsync<ToolException>(() => archive.VerifyAsync(sealedPoint, default));
+        Assert.Contains("SHA-256", error.Message);
+    }
+
+    [Theory]
+    [InlineData(3, false, "active scratch budget")]
+    [InlineData(2, false, "length changed")]
+    [InlineData(1, true, "current version changed")]
+    public async Task Version_capture_failure_does_not_advance_the_checkpoint(int versionSize, bool moved, string reason)
+    {
+        var archive = new Archive(new MemoryObjects(), Format.ScopeKey("b!source"));
+        var source = new FakeSource
+        {
+            FileVersions = _ => new("2.0", [new("1.0", versionSize, null, null)]),
+            VersionBytes = _ => "x"u8.ToArray(),
+            VersionRecheck = () =>
+            {
+                if (moved)
+                    throw new ToolException("The synthetic current version changed.");
+            }
+        };
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null, new TransferLimits(1, 2));
+        source.Set("previous", File("one", "root", "One", "a"));
+        var point = await backup.RunAsync(false, false, false, default);
+        source.Set("next");
+        var failure = await Assert.ThrowsAsync<ToolException>(() =>
+            backup.RunAsync(false, false, false, default, captureFileVersions: true));
+        Assert.Contains(reason, failure.Message);
+        var head = Assert.IsType<Head>(await archive.ReadHeadAsync(default));
+        Assert.Equal("previous", head.Catalog.Cursor);
+        Assert.Equal(point.Id, Assert.Single(head.Catalog.Points).Id);
+    }
+
     private string RestoreRunId() =>
         Assert.Single(scratchDirectory.GetDirectories("restore-jobs").SelectMany(directory => directory.GetDirectories())).Name;
 
@@ -576,11 +650,15 @@ public sealed class WorkflowTests : IDisposable
     {
         private Delta delta = new("root", "cursor", new Dictionary<string, Entry>());
         public string? LastCursor { get; private set; }
+        public string ContainerId => "b!source";
         private int copies;
         public int Copies => copies;
         public bool ExpireCursor { get; set; }
         public ContainerProperties? ContainerMetadata { get; init; }
         public Func<IReadOnlyCollection<Entry>, FileMetadataReport>? FileMetadataCapture { get; init; }
+        public Func<Entry, SourceFileVersions>? FileVersions { get; init; }
+        public Func<FileVersion, byte[]>? VersionBytes { get; init; }
+        public Action? VersionRecheck { get; init; }
         public byte[]? LargeBytes { get; init; }
         public long? InterruptAt { get; set; }
         public List<long> Ranges { get; } = [];
@@ -626,6 +704,21 @@ public sealed class WorkflowTests : IDisposable
 
         public Task<FileMetadataReport> CaptureFileMetadataAsync(IReadOnlyCollection<Entry> files, int concurrency, CancellationToken ct) =>
             Task.FromResult((FileMetadataCapture ?? throw new InvalidOperationException("Unexpected file metadata capture."))(files));
+
+        public Task<SourceFileVersions> ReadFileVersionsAsync(Entry item, CancellationToken ct) =>
+            Task.FromResult((FileVersions ?? throw new InvalidOperationException("Unexpected file version capture."))(item));
+
+        public Task RecheckFileVersionsAsync(Entry item, string? currentVersionId, CancellationToken ct)
+        {
+            VersionRecheck?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        public Task CopyFileVersionAsync(string itemId, FileVersion version, Stream destination, CancellationToken ct) =>
+            destination.WriteAsync((VersionBytes ?? throw new InvalidOperationException("Unexpected version download."))(version), ct).AsTask();
+
+        public Task<RangeSource> OpenFileVersionRangesAsync(string itemId, FileVersion version, CancellationToken ct) =>
+            throw new InvalidOperationException("Unexpected ranged version download.");
     }
 
     private sealed class FakeTarget : ITargetDrive

@@ -86,10 +86,13 @@ if ($Operation -eq 'Probe') {
     return
 }
 
-if ($settings.Contains('captureFileMetadata') -and $settings.captureFileMetadata -isnot [bool]) {
-    throw 'backup.captureFileMetadata must be a boolean.'
+foreach ($key in @('captureFileMetadata', 'captureFileVersions')) {
+    if ($settings.Contains($key) -and $settings[$key] -isnot [bool]) {
+        throw "backup.$key must be a boolean."
+    }
 }
 & (Join-Path $PSScriptRoot 'Invoke-SpeBackup.ps1') -ApplicationPath $app -ContainerId $containers `
     -Schedule $Operation -CaptureAccess:($settings.captureAccess -eq $true) `
     -CaptureContainerProperties:($settings.captureContainerProperties -eq $true) `
-    -CaptureFileMetadata:($settings.captureFileMetadata -eq $true) -SealPreviousUtcMonth:($Operation -eq 'Monthly')
+    -CaptureFileMetadata:($settings.captureFileMetadata -eq $true) `
+    -CaptureFileVersions:($settings.captureFileVersions -eq $true) -SealPreviousUtcMonth:($Operation -eq 'Monthly')

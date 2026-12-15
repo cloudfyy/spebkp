@@ -787,6 +787,149 @@ public sealed class GraphTests
         Assert.Throws<ToolException>(() => Command.Parse([..monthly, "--target-container", "b!target"]));
     }
 
+    [Theory]
+    [InlineData(null, Graph)]
+    [InlineData("global", "https://graph.microsoft.com")]
+    public async Task File_versions_follow_global_or_china_pages_and_download_only_pinned_versions(string? setting, string graph)
+    {
+        var cloud = Cloud.ForSetting(setting);
+        var next = $"{graph}{VersionsPath}?$skiptoken=next";
+        var location = new Uri("https://synthetic-transfer" + cloud.TransferSuffixes[0] + "/old-version");
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, VersionedItemPath);
+                return VersionedItem();
+            },
+            request =>
+            {
+                AssertGraph(request, VersionsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json($$$"""
+                    {
+                      "value":[
+                        {"id":"3.0","size":4},
+                        {"id":"2.0","size":3,"lastModifiedDateTime":"2025-01-02T03:04:05Z",
+                         "lastModifiedBy":{"user":{"displayName":"Synthetic editor"}},
+                         "@microsoft.graph.downloadUrl":"https://download.example.invalid"}
+                      ],
+                      "@odata.nextLink":"{{{next}}}"
+                    }
+                    """);
+            },
+            request =>
+            {
+                Assert.Equal(next, request.RequestUri?.AbsoluteUri);
+                AssertGraph(request, VersionsPath);
+                return Json("""{"value":[{"id":"1.0","size":2}]}""");
+            },
+            request =>
+            {
+                AssertGraph(request, $"{VersionsPath}/current");
+                return Json("""{"id":"3.0","size":4}""");
+            },
+            request =>
+            {
+                AssertGraph(request, $"{VersionsPath}/2.0/content");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return new HttpResponseMessage(HttpStatusCode.Redirect) { Headers = { Location = location } };
+            },
+            request =>
+            {
+                Assert.Equal(location, request.RequestUri);
+                Assert.Null(request.Headers.Authorization);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("old") };
+            },
+            request =>
+            {
+                AssertGraph(request, $"{VersionsPath}/2.0");
+                return Json("""{"id":"2.0","size":3,"lastModifiedDateTime":"2025-01-02T03:04:05Z"}""");
+            },
+            request =>
+            {
+                AssertGraph(request, $"{VersionsPath}/current");
+                return Json("""{"id":"3.0","size":4}""");
+            },
+            request =>
+            {
+                AssertGraph(request, VersionedItemPath);
+                return VersionedItem();
+            });
+        var source = new GraphDrive(client, cloud, new FakeToken(graph), "b!fixture");
+        var entry = new Entry("sourceFile", ItemKind.File, Size: 4, ETag: "\"drive-tag\"");
+        var history = await source.ReadFileVersionsAsync(entry, default);
+        Assert.Equal("3.0", history.CurrentVersionId);
+        Assert.Equal(new[] { "2.0", "1.0" }, history.PreviousVersions.Select(version => version.Id));
+        var version = history.PreviousVersions[0];
+        Assert.Equal("Synthetic editor", version.ModifiedBy?.GetProperty("user").GetProperty("displayName").GetString());
+        Assert.DoesNotContain("downloadUrl", JsonSerializer.Serialize(history, Format.Json));
+        using var bytes = new MemoryStream();
+        await source.CopyFileVersionAsync(entry.Id, version, bytes, default);
+        Assert.Equal("old", Encoding.UTF8.GetString(bytes.ToArray()));
+        await source.RecheckFileVersionsAsync(entry, history.CurrentVersionId, default);
+    }
+
+    [Theory]
+    [InlineData("""[{"id":"2.0","size":4}]""")]
+    [InlineData("""[{"id":"3.0","size":4},{"id":"3.0","size":4}]""")]
+    public async Task File_versions_reject_an_ambiguous_current_or_repeated_history_entry(string versions)
+    {
+        using var client = Client(_ => VersionedItem(), _ => Json($$"""{"value":{{versions}}}"""),
+            _ => Json("""{"id":"3.0","size":4}"""));
+        var entry = new Entry("sourceFile", ItemKind.File, Size: 4, ETag: "\"drive-tag\"");
+        var error = await Assert.ThrowsAsync<ToolException>(() => Drive(client).ReadFileVersionsAsync(entry, default));
+        Assert.Contains("Could not align", error.Message);
+    }
+
+    [Fact]
+    public async Task Historical_file_range_reads_are_unauthenticated_and_recheck_the_original_version()
+    {
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, $"{VersionsPath}/2.0");
+                return Json($$"""{"id":"2.0","size":4,"@microsoft.graph.downloadUrl":"{{Transfer}}"}""");
+            },
+            request =>
+            {
+                Assert.Equal(Transfer, request.RequestUri);
+                Assert.Null(request.Headers.Authorization);
+                Assert.Equal(new RangeHeaderValue(1, 2), request.Headers.Range);
+                return new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent("ld"u8.ToArray()) { Headers = { ContentRange = new ContentRangeHeaderValue(1, 2, 4) } }
+                };
+            },
+            request =>
+            {
+                AssertGraph(request, $"{VersionsPath}/2.0");
+                return Json("""{"id":"2.0","size":5}""");
+            });
+        var ranges = await Drive(client).OpenFileVersionRangesAsync("sourceFile", new FileVersion("2.0", 4, null, null), default);
+        var bytes = new byte[2];
+        await ranges.ReadAsync(1, bytes, default);
+        Assert.Equal("ld", Encoding.UTF8.GetString(bytes));
+        var check = Assert.IsType<Func<CancellationToken, Task>>(ranges.CheckVersionAsync);
+        var changed = await Assert.ThrowsAsync<ToolException>(() => check(default));
+        Assert.Contains("historical version changed", changed.Message);
+    }
+
+    [Fact]
+    public void File_version_capture_requires_its_own_backup_flag()
+    {
+        string[] command = ["backup", "--container", "b!source"];
+        Assert.False(Command.Parse(command).CaptureFileVersions);
+        var captured = Command.Parse([..command, "--capture-file-versions"]);
+        Assert.True(captured.CaptureFileVersions);
+        Assert.False(captured.CaptureAccess);
+        Assert.False(captured.CaptureFileMetadata);
+    }
+
+    private const string VersionedItemPath = "/v1.0/drives/b%21fixture/items/sourceFile";
+    private const string VersionsPath = VersionedItemPath + "/versions";
+
+    private static HttpResponseMessage VersionedItem() => Json("""{"id":"sourceFile","size":4,"eTag":"\"drive-tag\""}""");
+
     private const string MetadataColumnsPath = "/v1.0/storage/fileStorage/containers/b%21fixture/columns";
     private const string MetadataItemPath = "/v1.0/drives/b%21fixture/items/restored";
     private static readonly string MetadataRunId = Format.NewId();

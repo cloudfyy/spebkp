@@ -23,7 +23,8 @@ internal sealed record Checkpoint(
     string Id, DateTimeOffset CapturedAt, string RootId, bool Full, int Items, string ManifestHash,
     string? AccessHash = null, string? AccessId = null,
     string? ContainerPropertiesHash = null, string? ContainerPropertiesId = null,
-    string? FileMetadataHash = null, string? FileMetadataId = null);
+    string? FileMetadataHash = null, string? FileMetadataId = null,
+    string? FileVersionsHash = null, string? FileVersionsId = null);
 
 internal sealed record Catalog(int Schema, string Cursor, Checkpoint[] Points);
 internal sealed record Head(Catalog Catalog, string ETag);
@@ -32,7 +33,8 @@ internal sealed record Selection(string? Checkpoint, string? Month, DateTimeOffs
 internal sealed record Snapshot(Checkpoint Point, Dictionary<string, Entry> Entries);
 internal sealed record VerifyResult(
     int Files, int UniqueObjects, long UniqueBytes, bool AccessReportVerified,
-    bool ContainerPropertiesVerified = false, bool FileMetadataVerified = false);
+    bool ContainerPropertiesVerified = false, bool FileMetadataVerified = false,
+    bool FileVersionsVerified = false, int HistoricalVersions = 0);
 
 internal sealed class Archive(IObjectStore blobs, string scope)
 {
@@ -43,6 +45,7 @@ internal sealed class Archive(IObjectStore blobs, string scope)
     private string AccessKey(string id) => $"access/{scope}/{id}.json";
     private string ContainerPropertiesKey(string id) => $"container-properties/{scope}/{id}.json";
     private string FileMetadataKey(string id) => $"file-metadata/{scope}/{id}.json";
+    private string FileVersionsKey(string id) => $"file-versions/{scope}/{id}.json";
     private string RestoreAuditKey(string id) => $"restore-audit/{scope}/{id}.json";
     private static string ContentKey(string hash) => $"content/{hash[..2]}/{hash}";
 
@@ -68,18 +71,21 @@ internal sealed class Archive(IObjectStore blobs, string scope)
     public async Task<Checkpoint> CommitAsync(
         Head? previous, string root, string cursor, DateTimeOffset capturedAt, bool full,
         int items, IEnumerable<Entry> changes, AccessAudit? access, CancellationToken ct, ContainerProperties? properties = null,
-        FileMetadataReport? metadata = null)
+        FileMetadataReport? metadata = null, FileVersionReport? history = null)
     {
         if (properties is not null)
             ValidateContainerSource(properties);
         metadata?.Validate(scope);
+        history?.ValidateSource(scope);
         var id = Format.NewId();
         var hash = await WriteManifestAsync(id, changes, ct);
         var accessHash = access is null ? null : await WriteReportAsync(AccessKey(id), access, ct);
         var propertiesHash = properties is null ? null : await WriteReportAsync(ContainerPropertiesKey(id), properties, ct);
         var metadataHash = metadata is null ? null : await WriteReportAsync(FileMetadataKey(id), metadata, ct);
+        var versionsHash = history is null ? null : await WriteReportAsync(FileVersionsKey(id), history, ct);
         var point = new Checkpoint(id, capturedAt, root, full, items, hash, accessHash, access is null ? null : id,
-            propertiesHash, properties is null ? null : id, metadataHash, metadata is null ? null : id);
+            propertiesHash, properties is null ? null : id, metadataHash, metadata is null ? null : id,
+            versionsHash, history is null ? null : id);
         Checkpoint[] points = previous is null ? [point] : [..previous.Catalog.Points, point];
         var catalog = new Catalog(Schema, cursor, points);
         if (!await PutJsonAsync(Area.State, HeadKey, catalog, previous?.ETag, ct))
@@ -171,7 +177,8 @@ internal sealed class Archive(IObjectStore blobs, string scope)
                 p.Id, p.CapturedAt, p.Full, p.Items,
                 hasAccessReport = p.AccessHash is not null,
                 hasContainerProperties = p.ContainerPropertiesHash is not null,
-                hasFileMetadata = p.FileMetadataHash is not null
+                hasFileMetadata = p.FileMetadataHash is not null,
+                hasFileVersions = p.FileVersionsHash is not null
             }),
             months = months.Order(StringComparer.Ordinal)
         };
@@ -228,18 +235,7 @@ internal sealed class Archive(IObjectStore blobs, string scope)
         var files = snapshot.Entries.Values.Where(item => item.Kind == ItemKind.File).ToArray();
         var objects = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var item in files)
-        {
-            var hash = item.Sha256 ?? throw new ToolException("Snapshot file has no checksum.");
-            if (objects.TryGetValue(hash, out var length))
-            {
-                if (length != item.Size)
-                    throw new ToolException("The same checksum has conflicting sizes in the manifest.");
-                continue;
-            }
-            await using var blob = await MustOpenAsync(Area.Archive, ContentKey(hash), ct);
-            await CheckContentAsync(blob, hash, item.Size, ct);
-            objects.Add(hash, item.Size);
-        }
+            await VerifyContentAsync(item.Sha256, item.Size);
         var point = snapshot.Point;
         if (point.AccessHash is not null && point.AccessId is not null)
         {
@@ -251,8 +247,44 @@ internal sealed class Archive(IObjectStore blobs, string scope)
             await ReadContainerPropertiesAsync(point, ct);
         if (point.FileMetadataHash is not null)
             await ReadFileMetadataAsync(snapshot, ct);
+        var historicalVersions = 0;
+        if (point.FileVersionsHash is not null)
+        {
+            var history = await ReadFileVersionsAsync(snapshot, ct);
+            foreach (var version in history.Files.Values.SelectMany(file => file.PreviousVersions))
+            {
+                await VerifyContentAsync(version.Sha256, version.Size);
+                historicalVersions++;
+            }
+        }
         return new VerifyResult(files.Length, objects.Count, objects.Values.Sum(), point.AccessHash is not null,
-            point.ContainerPropertiesHash is not null, point.FileMetadataHash is not null);
+            point.ContainerPropertiesHash is not null, point.FileMetadataHash is not null,
+            point.FileVersionsHash is not null, historicalVersions);
+
+        async Task VerifyContentAsync(string? hash, long size)
+        {
+            if (hash is null)
+                throw new ToolException("A backup file or version has no checksum.");
+            if (objects.TryGetValue(hash, out var length))
+            {
+                if (length != size)
+                    throw new ToolException("The same checksum has conflicting sizes in the backup records.");
+                return;
+            }
+            await using var blob = await MustOpenAsync(Area.Archive, ContentKey(hash), ct);
+            await CheckContentAsync(blob, hash, size, ct);
+            objects.Add(hash, size);
+        }
+    }
+
+    public async Task<FileVersionReport> ReadFileVersionsAsync(Snapshot snapshot, CancellationToken ct)
+    {
+        if (snapshot.Point.FileVersionsId is not { } id || snapshot.Point.FileVersionsHash is not { } hash)
+            throw new ToolException("The selected checkpoint has no file version report. Back up with --capture-file-versions.");
+        var report = await ReadVerifiedReportAsync<FileVersionReport>(FileVersionsKey(id), hash, "file version report", ct);
+        report.ValidateSource(scope);
+        report.ValidateCoverage(snapshot.Entries);
+        return report;
     }
 
     public async Task<FileMetadataReport> ReadFileMetadataAsync(Snapshot snapshot, CancellationToken ct)
@@ -403,7 +435,8 @@ internal sealed class Archive(IObjectStore blobs, string scope)
             point.CapturedAt == default || !Format.IsHash(point.ManifestHash) || point.Items < 0 ||
             !ValidReportReference(point.AccessHash, point.AccessId) ||
             !ValidReportReference(point.ContainerPropertiesHash, point.ContainerPropertiesId) ||
-            !ValidReportReference(point.FileMetadataHash, point.FileMetadataId))
+            !ValidReportReference(point.FileMetadataHash, point.FileMetadataId) ||
+            !ValidReportReference(point.FileVersionsHash, point.FileVersionsId))
             throw new ToolException("Invalid checkpoint record.");
     }
 

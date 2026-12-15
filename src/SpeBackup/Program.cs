@@ -8,7 +8,8 @@ using SpeBackup;
 const string usage = """
     SharePoint Embedded Backup (Azure China or Azure Global)
 
-    backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties] [--capture-file-metadata]
+    backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties]
+            [--capture-file-metadata] [--capture-file-versions]
     list    --container ID
     verify  --container ID POINT
     inspect-container-access --container ID POINT
@@ -83,12 +84,12 @@ try
             var source = await services.DriveAsync(http, command.Container, "BACKUP", ct);
             var point = await new BackupEngine(archive, source, scratch, Console.Error, backupLimits)
                 .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct,
-                    command.CaptureContainerProperties, command.CaptureFileMetadata);
+                    command.CaptureContainerProperties, command.CaptureFileMetadata, command.CaptureFileVersions);
             result = new
             {
                 checkpoint = point.Id, point.CapturedAt, point.Full, point.Items,
                 hasAccessReport = point.AccessHash is not null, hasContainerProperties = point.ContainerPropertiesHash is not null,
-                hasFileMetadata = point.FileMetadataHash is not null
+                hasFileMetadata = point.FileMetadataHash is not null, hasFileVersions = point.FileVersionsHash is not null
             };
             break;
         case "list":
@@ -212,14 +213,14 @@ internal sealed record Command(
     string Name, string Container, string? Target, Selection Point, bool Full, bool Daily,
     bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId,
     TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false, bool CaptureFileMetadata = false,
-    string? RestoreRunId = null)
+    string? RestoreRunId = null, bool CaptureFileVersions = false)
 {
     public static Command Parse(string[] args)
     {
         var (values, flags) = args[0] switch
         {
             "backup" => (new[] { "--container" },
-                new[] { "--full", "--daily", "--capture-access", "--capture-container-properties", "--capture-file-metadata" }),
+                new[] { "--full", "--daily", "--capture-access", "--capture-container-properties", "--capture-file-metadata", "--capture-file-versions" }),
             "list" => (new[] { "--container" }, Array.Empty<string>()),
             "verify" or "inspect-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
@@ -302,6 +303,7 @@ internal sealed record Command(
         return new Command(args[0], container, target, new Selection(checkpoint, month, instant),
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
             path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"),
-            CaptureFileMetadata: options.ContainsKey("--capture-file-metadata"), RestoreRunId: restoreRun);
+            CaptureFileMetadata: options.ContainsKey("--capture-file-metadata"), RestoreRunId: restoreRun,
+            CaptureFileVersions: options.ContainsKey("--capture-file-versions"));
     }
 }

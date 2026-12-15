@@ -25,12 +25,17 @@ internal sealed record Delta(string RootId, string Cursor, IReadOnlyDictionary<s
 
 internal interface ISourceDrive
 {
+    string ContainerId { get; }
     Task<Delta> ReadDeltaAsync(string? cursor, CancellationToken ct);
     Task CopyFileAsync(Entry item, Stream destination, CancellationToken ct);
     Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct);
     Task<(AccessAudit? Access, ContainerProperties? Properties)> CaptureContainerAsync(
         bool captureAccess, bool captureProperties, CancellationToken ct);
     Task<FileMetadataReport> CaptureFileMetadataAsync(IReadOnlyCollection<Entry> files, int concurrency, CancellationToken ct);
+    Task<SourceFileVersions> ReadFileVersionsAsync(Entry item, CancellationToken ct);
+    Task RecheckFileVersionsAsync(Entry item, string? currentVersionId, CancellationToken ct);
+    Task CopyFileVersionAsync(string itemId, FileVersion version, Stream destination, CancellationToken ct);
+    Task<RangeSource> OpenFileVersionRangesAsync(string itemId, FileVersion version, CancellationToken ct);
 }
 
 internal sealed record AccessAudit(JsonElement Container, IReadOnlyList<JsonElement> Permissions);
