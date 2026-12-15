@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -203,12 +205,120 @@ public sealed class GraphTests
             request =>
             {
                 CheckRange(request, boundary, boundary + 2, boundary + 3);
+                return Throttled(TimeSpan.Zero);
+            },
+            request =>
+            {
+                CheckRange(request, boundary, boundary + 2, boundary + 3);
                 return Json($$$"""{"id":"large","size":{{{boundary + 3}}},"file":{}}""", HttpStatusCode.Created);
             });
         using var zero = new MemoryStream();
         Assert.Equal("file", (await Drive(client).WriteFileAsync("root", "Sample.txt", null, zero, default)).Id);
         using var large = new MemoryStream(new byte[boundary + 3]);
         Assert.Equal(large.Length, (await Drive(client).WriteFileAsync("root", "Large.txt", null, large, default)).Size);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_throttled_small_upload_replays_the_same_body_and_precondition(bool replace)
+    {
+        var existing = replace ? new TargetItem("file", ItemKind.File, 6, "\"original\"") : null;
+        using var client = AsyncClient(request => RespondAsync(request, HttpStatusCode.TooManyRequests),
+            request => RespondAsync(request, replace ? HttpStatusCode.OK : HttpStatusCode.Created));
+        using var content = new MemoryStream("record"u8.ToArray());
+        var result = await Drive(client).WriteFileAsync("root", "Sample.txt", existing, content, default);
+        Assert.Equal("file", result.Id);
+        Assert.Equal(6, content.Length);
+
+        async Task<HttpResponseMessage> RespondAsync(HttpRequestMessage request, HttpStatusCode status)
+        {
+            AssertGraph(request, replace ? "/v1.0/drives/b%21fixture/items/file/content" : "/v1.0/drives/b%21fixture/items/root:/Sample.txt:/content");
+            Assert.Equal(HttpMethod.Put, request.Method);
+            if (replace)
+                Assert.Equal("\"original\"", Assert.Single(request.Headers.IfMatch).Tag);
+            else
+                Assert.Equal("*", Assert.Single(request.Headers.IfNoneMatch).Tag);
+            var body = Assert.IsAssignableFrom<HttpContent>(request.Content);
+            Assert.Equal("record", Encoding.UTF8.GetString(await body.ReadAsByteArrayAsync()));
+            return status == HttpStatusCode.TooManyRequests ? Throttled(TimeSpan.Zero) :
+                Json("""{"id":"file","size":6,"file":{}}""", status);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Graph_write_retry_respects_retry_after_seconds_and_http_dates(bool useDate)
+    {
+        var clock = new Stopwatch();
+        using var client = Client(
+            request =>
+            {
+                Assert.Equal(HttpMethod.Patch, request.Method);
+                var response = Throttled(TimeSpan.FromSeconds(1));
+                if (useDate)
+                {
+                    var serverTime = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                    response.Headers.Date = serverTime;
+                    response.Headers.RetryAfter = new RetryConditionHeaderValue(serverTime.AddSeconds(1));
+                }
+                clock.Start();
+                return response;
+            },
+            request =>
+            {
+                Assert.Equal(HttpMethod.Patch, request.Method);
+                Assert.True(clock.Elapsed >= TimeSpan.FromMilliseconds(950));
+                return Json("{}");
+            });
+        await Drive(client).PatchContainerPropertiesAsync(new() { ["description"] = "Example" }, default);
+    }
+
+    [Fact]
+    public async Task A_throttled_write_holds_requests_that_were_already_acquiring_a_token()
+    {
+        using var client = Client(_ => Throttled(TimeSpan.FromMinutes(1)));
+        var token = new DelayedFirstToken();
+        var drive = new GraphDrive(client, Cloud.China, token, "b!fixture");
+        using var stop = new CancellationTokenSource();
+        var read = drive.RootIdAsync(stop.Token);
+        await token.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+        var write = drive.PatchContainerPropertiesAsync(new() { ["description"] = "Example" }, stop.Token);
+        token.Release();
+        var observation = Task.Delay(TimeSpan.FromMilliseconds(100));
+        var finished = await Task.WhenAny(read, write, observation);
+        stop.Cancel();
+        Assert.Same(observation, finished);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+    }
+
+    [Theory]
+    [InlineData(0, 5, "retry limit")]
+    [InlineData(360, 1, "longer than five minutes")]
+    public async Task Throttling_stops_with_a_safe_error_after_bounded_attempts_or_a_long_hint(int seconds, int attempts, string reason)
+    {
+        var calls = 0;
+        Func<HttpRequestMessage, HttpResponseMessage> respond = _ =>
+        {
+            calls++;
+            return Throttled(TimeSpan.FromSeconds(seconds));
+        };
+        using var client = Client(Enumerable.Repeat(respond, attempts).ToArray());
+        var error = await Assert.ThrowsAsync<ToolException>(() => Drive(client).CreateFolderAsync("root", "Example", default));
+        Assert.Equal(attempts, calls);
+        Assert.Contains("429", error.Message);
+        Assert.Contains(reason, error.Message);
+        Assert.DoesNotContain("private error details", error.Message);
+    }
+
+    [Fact]
+    public async Task A_graph_write_with_an_uncertain_service_error_is_not_replayed()
+    {
+        using var client = Client(_ => Json("{}", HttpStatusCode.ServiceUnavailable));
+        var error = await Assert.ThrowsAsync<ToolException>(() => Drive(client).CreateFolderAsync("root", "Example", default));
+        Assert.Contains("HTTP 503", error.Message);
     }
 
     [Theory]
@@ -337,6 +447,7 @@ public sealed class GraphTests
     [Theory]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     [InlineData(HttpStatusCode.Created)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
     public async Task Failed_or_invalid_creation_is_not_retried_or_activated(HttpStatusCode status)
     {
         var type = Guid.NewGuid();
@@ -344,14 +455,17 @@ public sealed class GraphTests
         using var client = Client(_ =>
         {
             calls++;
-            return Json($$"""{"id":"b!recovery","status":"inactive","containerTypeId":"{{Guid.NewGuid()}}"}""", status);
+            return status == HttpStatusCode.TooManyRequests ? Throttled(TimeSpan.FromSeconds(2)) :
+                Json($$"""{"id":"b!recovery","status":"inactive","containerTypeId":"{{Guid.NewGuid()}}"}""", status);
         });
         using var diagnostics = new StringWriter();
         var plan = TargetProvisioning.Parse("Recovery demo", type.ToString("D"), apply: true);
-        await Assert.ThrowsAsync<ToolException>(() => plan.RunAsync(Cloud.China,
+        var error = await Assert.ThrowsAsync<ToolException>(() => plan.RunAsync(Cloud.China,
             _ => Task.FromResult(new GraphDrive(client, Cloud.China, new FakeToken(), container: null)), diagnostics, default));
         Assert.Equal(1, calls);
         Assert.Empty(diagnostics.ToString());
+        if (status == HttpStatusCode.TooManyRequests)
+            Assert.Contains("Wait at least 2 seconds", error.Message);
     }
 
     [Fact]
@@ -1161,10 +1275,21 @@ public sealed class GraphTests
         }));
 
     private static GraphDrive Drive(HttpClient client) => new(client, Cloud.China, new FakeToken(), "b!fixture");
-    private static HttpClient Client(params Func<HttpRequestMessage, HttpResponseMessage>[] calls) => new(new Responses(calls));
+    private static HttpClient Client(params Func<HttpRequestMessage, HttpResponseMessage>[] calls) =>
+        new(new Responses(calls.Select<Func<HttpRequestMessage, HttpResponseMessage>, Func<HttpRequestMessage, Task<HttpResponseMessage>>>(
+            call => request => Task.FromResult(call(request)))));
+
+    private static HttpClient AsyncClient(params Func<HttpRequestMessage, Task<HttpResponseMessage>>[] calls) => new(new Responses(calls));
 
     private static HttpResponseMessage Json(string content, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(content, Encoding.UTF8, "application/json") };
+
+    private static HttpResponseMessage Throttled(TimeSpan delay) =>
+        new(HttpStatusCode.TooManyRequests)
+        {
+            Headers = { RetryAfter = new RetryConditionHeaderValue(delay) },
+            Content = new StringContent("private error details")
+        };
 
     private static void AssertGraph(HttpRequestMessage request, string path)
     {
@@ -1180,12 +1305,36 @@ public sealed class GraphTests
         Assert.Equal(to - from + 1, request.Content?.Headers.ContentLength);
     }
 
-    private sealed class Responses(Func<HttpRequestMessage, HttpResponseMessage>[] calls) : HttpMessageHandler
+    private sealed class Responses(IEnumerable<Func<HttpRequestMessage, Task<HttpResponseMessage>>> calls) : HttpMessageHandler
     {
-        private readonly Queue<Func<HttpRequestMessage, HttpResponseMessage>> handlers = new(calls);
+        private readonly ConcurrentQueue<Func<HttpRequestMessage, Task<HttpResponseMessage>>> handlers = new(calls);
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(handlers.Dequeue()(request));
+            handlers.TryDequeue(out var handle) ? handle(request) : throw new InvalidOperationException("Unexpected synthetic HTTP request.");
+    }
+
+    private sealed class DelayedFirstToken : TokenCredential
+    {
+        private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly FakeToken credential = new();
+        private int calls;
+
+        public Task Entered => entered.Task;
+        public void Release() => released.TrySetResult();
+
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            credential.GetToken(requestContext, cancellationToken);
+
+        public override async ValueTask<AccessToken> GetTokenAsync(TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                entered.TrySetResult();
+                await released.Task.WaitAsync(cancellationToken);
+            }
+            return await credential.GetTokenAsync(requestContext, cancellationToken);
+        }
     }
 
     private sealed class FakeToken(string graph = Graph) : TokenCredential

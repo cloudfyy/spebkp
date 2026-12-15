@@ -13,17 +13,27 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     : ISourceDrive, ITargetDrive
 {
     private const int ChunkSize = 32 * 320 * 1024;
+    private const int MaxRetries = 4;
+    private static readonly TimeSpan MaxRetryWait = TimeSpan.FromMinutes(5);
     private const string ItemFields = "id,name,parentReference,folder,file,deleted,size,eTag,cTag,lastModifiedDateTime";
     private const string ContainersPath = "storage/fileStorage/containers";
     public string ContainerId => container ?? throw new ToolException("This operation requires an existing SPE container.");
     private string drive => $"drives/{Segment(ContainerId)}";
     private string storage => $"{ContainersPath}/{Segment(ContainerId)}";
     private long throttleUntil;
+    private enum RetryPolicy { None, ThrottledOnly, Transient }
 
     public async Task<(string Id, string Status)> CreateTargetAsync(string displayName, Guid typeId, CancellationToken ct)
     {
         using var response = await SendGraphAsync(HttpMethod.Post, Endpoint(ContainersPath), ct,
-            () => JsonContent.Create(new { displayName, containerTypeId = typeId }));
+            () => JsonContent.Create(new { displayName, containerTypeId = typeId }), retryThrottled: false);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            var wait = RetryDelay(response) is { } delay
+                ? $"Wait at least {Math.Ceiling(delay.TotalSeconds).ToString(CultureInfo.InvariantCulture)} seconds before retrying."
+                : "Wait before retrying.";
+            throw new ToolException($"Graph throttled target creation (HTTP 429). The request was not retried. {wait}");
+        }
         if (response.StatusCode != HttpStatusCode.Created)
             throw new ToolException($"Could not confirm creation of the SPE recovery target (HTTP {(int)response.StatusCode}). Check the tenant for an existing result and verify the registered container type and Create permission before retrying.");
         var created = await ReadObjectAsync(response, ct);
@@ -472,8 +482,9 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             if (resume?.Session is not null)
                 throw new ToolException("The saved upload session is not valid for this file size.");
             var suffix = existing is null ? "/content?@microsoft.graph.conflictBehavior=fail" : "/content";
+            var start = content.Position;
             using var response = await SendGraphAsync(HttpMethod.Put, Endpoint(path + suffix), ct,
-                () => new StreamContent(content) { Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") } },
+                () => new ReplayableUploadContent(content, start) { Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") } },
                 ifMatch: etag, createOnly: existing is null);
             Require(response, "upload the target file", HttpStatusCode.OK, HttpStatusCode.Created);
             return ReadTarget(await ReadObjectAsync(response, ct));
@@ -525,7 +536,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
                 var body = new ByteArrayContent(buffer, 0, count);
                 body.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + count - 1, total);
                 return new HttpRequestMessage(HttpMethod.Put, url) { Content = body };
-            }, retryable: true, ct);
+            }, RetryPolicy.Transient, ct);
             CheckSessionExists(response, resume is not null);
             if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
             {
@@ -554,7 +565,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
 
     private async Task<long> ReadUploadOffsetAsync(Uri url, long total, bool resumable, CancellationToken ct)
     {
-        using var status = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retryable: true, ct);
+        using var status = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), RetryPolicy.Transient, ct);
         CheckSessionExists(status, resumable);
         Require(status, "check the upload session status", HttpStatusCode.OK);
         return ParseUploadOffset(await ReadObjectAsync(status, ct), total);
@@ -622,7 +633,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     }
 
     private Task<HttpResponseMessage> SendTransferAsync(Uri url, RangeHeaderValue? range, CancellationToken ct) =>
-        SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url) { Headers = { Range = range } }, retryable: true, ct);
+        SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url) { Headers = { Range = range } }, RetryPolicy.Transient, ct);
 
     private async Task<JsonElement> GetObjectAsync(string path, string operation, CancellationToken ct)
     {
@@ -631,61 +642,85 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return await ReadObjectAsync(response, ct);
     }
 
-    private async Task<HttpResponseMessage> SendGraphAsync(
-        HttpMethod method, Uri url, CancellationToken ct, Func<HttpContent>? content = null, string? ifMatch = null, bool createOnly = false)
+    private Task<HttpResponseMessage> SendGraphAsync(
+        HttpMethod method, Uri url, CancellationToken ct, Func<HttpContent>? content = null, string? ifMatch = null,
+        bool createOnly = false, bool retryThrottled = true)
     {
         GraphLink(url.AbsoluteUri);
         EntityTagHeaderValue? targetTag = null;
         if (ifMatch is not null && (!EntityTagHeaderValue.TryParse(ifMatch, out targetTag) || targetTag == EntityTagHeaderValue.Any))
             throw new ToolException("Graph returned an invalid ETag for a conditional update.");
-        var token = await credential.GetTokenAsync(new TokenRequestContext([$"{cloud.Graph.GetLeftPart(UriPartial.Authority)}/.default"]), ct);
-        return await SendAsync(() =>
+        var context = new TokenRequestContext([$"{cloud.Graph.GetLeftPart(UriPartial.Authority)}/.default"]);
+        var policy = method == HttpMethod.Get ? RetryPolicy.Transient :
+            retryThrottled ? RetryPolicy.ThrottledOnly : RetryPolicy.None;
+        return SendAsync(() =>
         {
             var request = new HttpRequestMessage(method, url) { Content = content?.Invoke() };
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);
             if (targetTag is not null)
                 request.Headers.IfMatch.Add(targetTag);
             if (createOnly)
                 request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
             return request;
-        }, retryable: method == HttpMethod.Get, ct);
+        }, policy, ct, context);
     }
 
     private async Task<HttpResponseMessage> SendAsync(
-        Func<HttpRequestMessage> factory, bool retryable, CancellationToken ct)
+        Func<HttpRequestMessage> factory, RetryPolicy policy, CancellationToken ct, TokenRequestContext? context = null)
     {
-        const int maxRetries = 4;
         for (var attempt = 0; ; attempt++)
         {
-            long remaining;
-            while ((remaining = Volatile.Read(ref throttleUntil) - Environment.TickCount64) > 0)
-                await Task.Delay(TimeSpan.FromMilliseconds(remaining), ct);
+            AccessToken? token;
+            do
+            {
+                long remaining;
+                while ((remaining = Volatile.Read(ref throttleUntil) - Environment.TickCount64) > 0)
+                    await Task.Delay(TimeSpan.FromMilliseconds(remaining), ct);
+                ct.ThrowIfCancellationRequested();
+                token = context is { } graphContext ? await credential.GetTokenAsync(graphContext, ct) : null;
+            } while (Volatile.Read(ref throttleUntil) > Environment.TickCount64);
+
             using var request = factory();
+            if (token is { } graphToken)
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", graphToken.Token);
             HttpResponseMessage response;
             try
             {
                 response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             }
-            catch (HttpRequestException) when (retryable && attempt < maxRetries)
+            catch (HttpRequestException) when (policy == RetryPolicy.Transient && attempt < MaxRetries)
             {
                 await Task.Delay(Backoff(attempt), ct);
                 continue;
             }
-            if (!retryable || attempt >= maxRetries || (int)response.StatusCode is not (429 or 502 or 503 or 504))
+            var throttled = response.StatusCode == HttpStatusCode.TooManyRequests;
+            if (!throttled && (policy != RetryPolicy.Transient || attempt >= MaxRetries ||
+                response.StatusCode is not (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)))
                 return response;
+
+            var wait = RetryDelay(response) ?? Backoff(attempt);
+            if (throttled)
+            {
+                DelayOtherRequests(wait > MaxRetryWait ? MaxRetryWait : wait);
+                if (policy == RetryPolicy.None)
+                    return response;
+            }
             using (response)
             {
-                var retry = response.Headers.RetryAfter;
-                var hint = retry?.Delta ?? retry?.Date - DateTimeOffset.UtcNow;
-                if (hint > TimeSpan.FromMinutes(5))
-                    throw new ToolException($"Graph requested a long retry delay (HTTP {(int)response.StatusCode}). Retry the job later.");
-                var wait = hint is { } delay && delay >= TimeSpan.Zero ? delay : Backoff(attempt);
-                if (response.StatusCode == HttpStatusCode.TooManyRequests)
-                    DelayOtherRequests(wait);
-                else
-                    await Task.Delay(wait, ct);
+                if (wait > MaxRetryWait)
+                    throw new ToolException($"Graph or SharePoint requested a retry delay longer than five minutes (HTTP {(int)response.StatusCode}). Retry the job later.");
+                if (attempt >= MaxRetries)
+                    throw new ToolException("Graph or SharePoint is still throttling this operation (HTTP 429) after the retry limit. Wait before retrying the job.");
             }
+            if (!throttled)
+                await Task.Delay(wait, ct);
         }
+    }
+
+    private static TimeSpan? RetryDelay(HttpResponseMessage response)
+    {
+        var retry = response.Headers.RetryAfter;
+        var delay = retry?.Delta ?? retry?.Date - (response.Headers.Date ?? DateTimeOffset.UtcNow);
+        return delay is { } value && value >= TimeSpan.Zero ? value : null;
     }
 
     private void DelayOtherRequests(TimeSpan delay)
@@ -703,6 +738,25 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
 
     private static TimeSpan Backoff(int attempt) =>
         TimeSpan.FromMilliseconds(500 * (1 << attempt) + Random.Shared.Next(250));
+
+    // The scratch download owns the stream, not the individual HTTP attempts.
+    private sealed class ReplayableUploadContent(Stream source, long start) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = source.Length - start;
+            return true;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            source.Position = start;
+            return source.CopyToAsync(stream, cancellationToken);
+        }
+    }
 
     private Uri Endpoint(string path) => new(cloud.Graph, "v1.0/" + path);
 

@@ -311,8 +311,9 @@ $target = ($created | ConvertFrom-Json).targetContainerId
 
 Save `$target` privately and use it with `restore --target-container`. The
 command does not restore content, settings, permissions, or sharing links.
-Creation is not idempotent and is not retried automatically. If activation
-fails, use the already-created ID shown on stderr and have an authorized
+Creation is not idempotent and is not retried automatically. If Graph
+rejects creation with HTTP 429, the CLI reports the retry delay if provided.
+If activation fails, use the already-created ID shown on stderr and have an authorized
 operator [activate it](https://learn.microsoft.com/graph/api/filestoragecontainer-activate);
 do not rerun creation blindly. An inactive container can be removed by
 SharePoint after 24 hours. If the create response is lost, check the tenant
@@ -673,9 +674,26 @@ For example, set `SPE_TRANSFER_CONCURRENCY=3` and
 at most 10 GiB. Increase the byte budget to fit the largest file; the tool
 rejects an oversized file. The budget limits this run's active file sizes,
 not existing partial downloads, logs, or another process's disk usage.
-Monitor actual free space. Parallel Graph requests back off together on
-throttled retries; start with low concurrency and increase it only after
-measuring the worker and tenant.
+Monitor actual free space. Start with low concurrency and increase it only
+after measuring the worker and tenant.
+
+## Throttling and transient failures
+
+For Microsoft Graph and SharePoint transfers, an explicit `429 Too Many
+Requests` triggers at most four retries. The CLI honors `Retry-After`
+(seconds or an HTTP date) and otherwise uses exponential backoff with
+jitter. Parallel requests on the same drive client share the throttling
+wait. A suggested delay over five minutes or repeated throttling beyond
+the retry limit stops the operation with a redacted error. `create-target`
+remains operator-controlled and never replays the creation request.
+
+Reads and ranges sent to the same upload session can also retry transient
+connections and HTTP 502, 503 or 504. Other writes are retried only when
+explicitly rejected with 429; a connection error or 5xx can mean a write
+already happened. Use the existing restore run to reconcile interrupted
+writes instead of starting another restore. A failed backup does not
+advance its committed checkpoint. Azure Blob Storage and Key Vault use
+the bounded retry policies of their Azure SDKs.
 
 ## Run logs
 
