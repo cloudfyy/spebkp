@@ -775,6 +775,18 @@ public sealed class GraphTests
         Assert.True(Command.Parse([..valid, "--apply"]).Apply);
     }
 
+    [Fact]
+    public void Container_access_inspection_requires_one_point_and_rejects_write_options()
+    {
+        string[] command = ["inspect-container-access", "--container", "b!source"];
+        Assert.Throws<ToolException>(() => Command.Parse(command));
+        string[] monthly = [..command, "--month", "2025-01"];
+        Assert.Equal("2025-01", Command.Parse(monthly).Point.Month);
+        Assert.Throws<ToolException>(() => Command.Parse([..monthly, "--checkpoint", "latest"]));
+        Assert.Throws<ToolException>(() => Command.Parse([..monthly, "--apply"]));
+        Assert.Throws<ToolException>(() => Command.Parse([..monthly, "--target-container", "b!target"]));
+    }
+
     private const string MetadataColumnsPath = "/v1.0/storage/fileStorage/containers/b%21fixture/columns";
     private const string MetadataItemPath = "/v1.0/drives/b%21fixture/items/restored";
     private static readonly string MetadataRunId = Format.NewId();

@@ -130,6 +130,40 @@ Public API references: [SPE file management](https://learn.microsoft.com/en-us/s
 [delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0),
 and [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0).
 
+### Permission recovery constraints
+
+- **Container roles.** The Graph v1.0
+  [list](https://learn.microsoft.com/en-us/graph/api/filestoragecontainer-list-permissions?view=graph-rest-1.0)
+  and [add](https://learn.microsoft.com/en-us/graph/api/filestoragecontainer-post-permissions?view=graph-rest-1.0)
+  APIs document app-only `FileStorageContainer.Selected` in Global and China.
+  The SPE container-type permissions for these operations are
+  `EnumeratePermissions` and `AddPermissions`, respectively. Keep the backup
+  app read-only. An added role applies throughout the target container.
+  [Inspection](./configuration.md#inspect-archived-container-access) reads the
+  default container-scoped audit, not the list of all users with item access.
+- **Identity and role matching.** Require an explicitly approved mapping to
+  a verified target tenant and principal before any writes. A display name,
+  email address, or site-local user ID is not a stable mapping. The
+  documented add example uses the destination user's current UPN; check it
+  against the approved target Entra object ID before adding a missing grant.
+  Do not replace existing roles or expand group membership during recovery.
+  `principalOwner` is a separate lifecycle role, not an ordinary `owner`
+  assignment. Its [transfer API](https://learn.microsoft.com/en-us/graph/api/filestoragecontainer-transferprincipalownership?view=graph-rest-beta)
+  is beta, delegated-only, and not documented for China; do not replay it.
+- **Item grants and links.** SPE supports
+  [additive item permissions](https://learn.microsoft.com/en-us/sharepoint/dev/embedded/build/share-files-manage-permissions)
+  but not breaking inheritance. The Graph
+  [permission resource](https://learn.microsoft.com/en-us/graph/api/resources/permission?view=graph-rest-1.0)
+  notes that SharePoint libraries can omit `inheritedFrom`. Absence of that
+  field is not proof of a direct grant. Confirm app-only visibility and
+  classification on test files with known container, folder and direct
+  permissions before enabling item recovery. Do not copy share tokens or
+  URLs, create broader links, or invite new guests to recreate a grant.
+
+These are public API contracts, not live tenant results. Before enabling
+writes, confirm the target identities, conflict behavior and SPE sharing
+policy in a test container for the selected cloud.
+
 ## Backup download TODOs
 
 - [x] Download large source files in chunks using HTTP `Range` requests.

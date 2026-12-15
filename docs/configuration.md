@@ -270,6 +270,28 @@ APIs in the selected tenant before relying on them, especially in Azure China.
 Permission and API errors are not treated as empty property sets. Keep these
 records out of Git and shared logs.
 
+## Inspect archived container access
+
+Back up container-scoped grants with `--capture-access` or
+`backup.captureAccess: true` for scheduled backups. The private report under
+`spe-archive/access/` can contain principal IDs and other personal data.
+Keep the raw report in protected storage, not in Git or shared logs.
+
+```powershell
+& $app backup --container $source --capture-access
+& $app inspect-container-access --container $source --checkpoint $checkpoint
+```
+
+Inspection also accepts the existing `--month` and `--at` selectors. It
+needs only Blob access, validates the report checksum and source container,
+and does not contact SPE or change permissions. A checkpoint without an
+access report cannot be inspected. The JSON result counts records by role,
+including `principalOwner` separately from `owner`; it counts unknown or
+multiple-role records as unclassified. `entraUserIdRecords` counts records
+with a validly formatted `grantedToV2.user.id`, not identities verified in
+the target tenant. No principal details are printed. This is not a forecast
+of effective access or a grant restore.
+
 ## Back up and restore file metadata
 
 Set `--capture-file-metadata` for manual backups or

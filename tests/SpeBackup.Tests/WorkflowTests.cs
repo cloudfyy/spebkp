@@ -65,6 +65,58 @@ public sealed class WorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task Container_access_inspection_counts_sealed_records_without_disclosing_identities()
+    {
+        const string container = "b!source";
+        var storage = new MemoryObjects();
+        var archive = new Archive(storage, Format.ScopeKey(container));
+        var user = new { user = new { id = Guid.NewGuid(), userPrincipalName = "member@example.invalid" } };
+        var audit = new AccessAudit(JsonSerializer.SerializeToElement(new { id = container }),
+        [
+            Grant(["owner"], user),
+            Grant(["principalOwner"], user),
+            Grant(["manager"], new { group = new { id = Guid.NewGuid() } }),
+            Grant(["writer"], new { siteUser = new { id = "13" } }),
+            Grant(["reader"], user),
+            Grant(["unknown"], null),
+            Grant(["reader", "writer"], null)
+        ]);
+        var point = await archive.CommitAsync(null, "root", "cursor", DateTimeOffset.UtcNow, true, 0, [], audit, default);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        var monthly = await archive.SealAsync(snapshot, default);
+        storage.DropState();
+        var selection = new Selection(null, monthly.Point.CapturedAt.ToString("yyyy-MM"), null);
+
+        var summary = await archive.InspectContainerAccessAsync(selection, default);
+        Assert.Equal(new ContainerAccessSummary(monthly.Point.Id, 7, 1, 1, 1, 1, 1, 2, 3), summary);
+        var json = JsonSerializer.Serialize(summary, Format.Json);
+        Assert.DoesNotContain("member@example.invalid", json);
+        Assert.DoesNotContain(user.user.id.ToString(), json);
+        Assert.DoesNotContain(container, json);
+
+        storage.Replace(Area.Archive, Assert.Single(storage.Keys(Area.Archive, "access/")), "{}"u8.ToArray());
+        var corrupt = await Assert.ThrowsAsync<ToolException>(() => archive.InspectContainerAccessAsync(selection, default));
+        Assert.Contains("SHA-256", corrupt.Message);
+
+        static JsonElement Grant(string[] roles, object? identity) =>
+            JsonSerializer.SerializeToElement(new { roles, grantedToV2 = identity });
+    }
+
+    [Theory]
+    [InlineData(false, "no container access report")]
+    [InlineData(true, "does not match the backup source")]
+    public async Task Container_access_inspection_rejects_missing_or_wrong_source_reports(bool wrongSource, string reason)
+    {
+        var archive = new Archive(new MemoryObjects(), Format.ScopeKey("b!source"));
+        var audit = wrongSource ? new AccessAudit(JsonSerializer.SerializeToElement(new { id = "b!other" }), []) : null;
+        await archive.CommitAsync(null, "root", "cursor", DateTimeOffset.UtcNow, true, 0, [], audit, default);
+
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            archive.InspectContainerAccessAsync(new Selection("latest", null, null), default));
+        Assert.Contains(reason, error.Message);
+    }
+
+    [Fact]
     public async Task Opt_in_container_properties_remain_verified_and_available_after_monthly_sealing()
     {
         const string container = "b!source";

@@ -11,6 +11,7 @@ const string usage = """
     backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties] [--capture-file-metadata]
     list    --container ID
     verify  --container ID POINT
+    inspect-container-access --container ID POINT
     seal    --container ID (--checkpoint ID|latest | --at UTC)
     create-target --name NAME --container-type-id GUID [--apply]
     restore-container-properties --container ID POINT --target-container ID [--apply]
@@ -96,6 +97,9 @@ try
         case "verify":
             var verified = await archive.ReadSnapshotAsync(command.Point, ct);
             result = new { checkpoint = verified.Point.Id, verification = await archive.VerifyAsync(verified, ct) };
+            break;
+        case "inspect-container-access":
+            result = await archive.InspectContainerAccessAsync(command.Point, ct);
             break;
         case "seal":
             var snapshot = await archive.ReadSnapshotAsync(command.Point, ct);
@@ -217,7 +221,7 @@ internal sealed record Command(
             "backup" => (new[] { "--container" },
                 new[] { "--full", "--daily", "--capture-access", "--capture-container-properties", "--capture-file-metadata" }),
             "list" => (new[] { "--container" }, Array.Empty<string>()),
-            "verify" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
+            "verify" or "inspect-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
             "create-target" => (new[] { "--name", "--container-type-id" }, new[] { "--apply" }),
             "restore-container-properties" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container" },
@@ -260,7 +264,7 @@ internal sealed record Command(
         var checkpoint = options.GetValueOrDefault("--checkpoint");
         var month = options.GetValueOrDefault("--month");
         var at = options.GetValueOrDefault("--at");
-        if (args[0] is "verify" or "seal" or "restore" or "restore-container-properties" or "restore-file-metadata" &&
+        if (args[0] is "verify" or "inspect-container-access" or "seal" or "restore" or "restore-container-properties" or "restore-file-metadata" &&
             new[] { checkpoint, month, at }.Count(s => s is not null) != 1)
             throw new ToolException("Choose exactly one supported point selector: --checkpoint, --month, or --at.");
         if (checkpoint is not null && checkpoint != "latest" && !Format.IsCheckpoint(checkpoint))
