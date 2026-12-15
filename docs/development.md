@@ -52,6 +52,16 @@ authenticate to cloud resources. Before production use, validate app
 permissions, delta and transfer endpoints, large-file behavior, and recovery
 times with a test container in the selected cloud.
 
+For local development on Windows, publish an executable for the current host
+without using the Linux deployment directory:
+
+```powershell
+dotnet publish .\src\SpeBackup\SpeBackup.csproj -c Release --no-restore -o .\artifacts\spe-backup-win
+& .\artifacts\spe-backup-win\SpeBackup.exe --help
+```
+
+For Ubuntu deployment, use the [Linux x64 publish command](../README.md#build).
+
 ## Before committing
 
 The [repository privacy rules](../AGENTS.md) apply to every commit, including

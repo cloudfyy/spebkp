@@ -2,12 +2,16 @@
 
 ## Build
 
-From the repository root with the .NET 10 SDK:
+From the repository root with the .NET 10 SDK, publish the executable for the
+Linux x64 Hybrid Worker:
 
 ```powershell
 dotnet restore .\SpeBackup.slnx --locked-mode
-dotnet publish .\src\SpeBackup\SpeBackup.csproj -c Release --no-restore -p:UseAppHost=false -o .\artifacts\spe-backup
+dotnet publish .\src\SpeBackup\SpeBackup.csproj -c Release -r linux-x64 --self-contained false --no-restore -o .\artifacts\spe-backup
 ```
+
+The output directory contains `SpeBackup` and its dependencies. Deploy the
+whole directory; the worker runs `SpeBackup` directly and needs the .NET 10 runtime.
 
 ## Deploy
 

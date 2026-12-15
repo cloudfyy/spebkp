@@ -129,7 +129,7 @@ lock is in the same `scratch` directory.
 4. Identify the data disk at LUN 0 (typically `/dev/disk/azure/scsi1/lun0`).
    Initialize it **only if confirmed empty and new**. Mount it by UUID at
    the configured data directory and keep it worker-only. Transfer the
-   [published .NET payload](../README.md#build) and the
+   [published Linux x64 executable and its dependencies](../README.md#build) and the
    [installer](../scripts/Install-SpeHybridWorker.sh),
    [data disk resolver](../scripts/Get-SpeWorkerDataDirectory.ps1),
    [worker script](../scripts/Invoke-SpeHybridWorker.ps1), and
@@ -146,6 +146,8 @@ lock is in the same `scratch` directory.
    `/etc/spe-backup/worker.json` and the scratch and log directories. When
    upgrading an existing worker, update both roles with `SPE_LOG_CONTAINER`
    and reinstall the CLI and worker scripts, then republish the Runbooks.
+   The installer sets execute permissions on `/opt/spe-backup/app/SpeBackup`.
+   A payload containing only DLLs is no longer accepted.
    To switch mount paths, pause and drain jobs first. Keep or migrate the
    existing scratch and log directories before resuming the schedules.
 
@@ -179,15 +181,15 @@ not delete or replace non-PowerShell Runbooks.
 
 ## Manual backup and restore
 
-The examples assume `$app` is the published DLL and `$source`, `$target`,
-and `$checkpoint` are provided by the operator at runtime.
+Set `$app` to the published `SpeBackup` executable (`SpeBackup.exe` on
+Windows) and define `$source`, `$target`, and `$checkpoint` at runtime.
 
 ```powershell
-dotnet $app backup --container $source
-dotnet $app backup --container $source --daily
-dotnet $app list --container $source
-dotnet $app verify --container $source --checkpoint latest
-dotnet $app seal --container $source --checkpoint latest
+& $app backup --container $source
+& $app backup --container $source --daily
+& $app list --container $source
+& $app verify --container $source --checkpoint latest
+& $app seal --container $source --checkpoint latest
 ```
 
 Use the checkpoint ID returned by `backup` or `list`. `--at` selects the last
@@ -201,13 +203,13 @@ and grants as a private audit object; it never replays grants.
 
 ```powershell
 # Preview without writing to SPE.
-dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery'
+& $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery'
 
 # Execute only after reviewing the preview.
-dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply
+& $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply
 
 # Resume an interrupted applied restore on the same worker disk.
-dotnet $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply --resume $runId
+& $app restore --container $source --checkpoint $checkpoint --target-container $target --path 'Demo' --into 'Recovery' --apply --resume $runId
 ```
 
 `--path` is relative to the SPE root, uses `/`, and includes the selected item's

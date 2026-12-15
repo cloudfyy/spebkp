@@ -4,7 +4,8 @@ $root = Split-Path (Split-Path $PSScriptRoot)
 $scripts = Join-Path $root 'scripts'
 $fixture = Join-Path ([IO.Path]::GetTempPath()) "spe-tests-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $fixture | Out-Null
-$app = Join-Path $fixture 'SpeBackup.dll'
+$app = Join-Path $fixture 'SpeBackupFixture.ps1'
+$legacyDll = Join-Path $fixture 'SpeBackup.dll'
 $config = Join-Path $fixture 'worker.json'
 $restore = Join-Path $fixture 'restore.json'
 $fixtureState = @{ calls = [Collections.Generic.List[object]]::new(); points = @(); mounted = $true }
@@ -18,7 +19,7 @@ function /usr/bin/mountpoint {
     $global:LASTEXITCODE = if ($fixtureState.mounted) { 0 } else { 1 }
 }
 
-function dotnet {
+function Invoke-FakeSpeBackup {
     $fixtureState.calls.Add([pscustomobject]@{
         Arguments = @($args)
         Identity = $env:SPE_MI_CLIENT_ID
@@ -29,18 +30,34 @@ function dotnet {
         TransferBudget = $env:SPE_TRANSFER_MAX_BYTES
     })
     $global:LASTEXITCODE = 0
-    switch ($args[1]) {
+    switch ($args[0]) {
+        'backup' { @{ checkpoint = 'a' * 32 } | ConvertTo-Json -Compress }
         'list' { @{ checkpoints = $fixtureState.points } | ConvertTo-Json -Depth 3 -Compress }
         'seal' { '{"sealed":true}' }
+        'verify' { '{"verified":true}' }
     }
 }
+
+function dotnet { throw 'Worker scripts must invoke the published executable directly.' }
 
 function Assert-Test([bool] $pass, [string] $message) {
     if (-not $pass) { throw $message }
 }
 
 try {
-    New-Item -ItemType File -Path $app | Out-Null
+    Set-Content -LiteralPath $app -Value 'Invoke-FakeSpeBackup @args'
+    New-Item -ItemType File -Path $legacyDll | Out-Null
+    foreach ($launch in @(
+        { & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $legacyDll },
+        { & (Join-Path $scripts 'Invoke-SpeBackup.ps1') -Schedule Hourly -ContainerId 'b!source' -ApplicationPath $legacyDll }
+    )) {
+        $rejected = $false
+        try { & $launch | Out-Null } catch {
+            if ($_.Exception.Message -notmatch 'published SpeBackup executable') { throw }
+            $rejected = $true
+        }
+        Assert-Test $rejected 'A worker script accepted an old DLL-only publish.'
+    }
     $environment = @{
         SPE_CLOUD = 'china'
         SPE_TENANT_ID = 'synthetic-tenant'
@@ -89,6 +106,12 @@ try {
         -and $applied.TransferConcurrency -eq '2' -and $applied.TransferBudget -eq '67108864') `
         'Confirmed restore did not pass resume and transfer settings.'
 
+    $fixtureState.calls.Clear()
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Daily -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
+    Assert-Test ($fixtureState.calls.Count -eq 2 -and $fixtureState.calls[0].Arguments[0] -eq 'backup' -and
+        '--daily' -in $fixtureState.calls[0].Arguments -and $fixtureState.calls[1].Arguments[0] -eq 'verify') `
+        'The daily backup and verification did not dispatch to the executable.'
+
     $now = [DateTimeOffset]::UtcNow
     $thisMonth = [DateTimeOffset]::new($now.Year, $now.Month, 1, 0, 0, 0, [TimeSpan]::Zero)
     $fixtureState.points = @(
@@ -99,9 +122,9 @@ try {
     )
     $fixtureState.calls.Clear()
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Monthly -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
-    Assert-Test ($fixtureState.calls.Count -eq 2 -and $fixtureState.calls[0].Arguments[1] -eq 'list') 'Monthly ran an unexpected command.'
+    Assert-Test ($fixtureState.calls.Count -eq 2 -and $fixtureState.calls[0].Arguments[0] -eq 'list') 'Monthly ran an unexpected command.'
     Assert-Test ($fixtureState.calls[1].Identity -eq 'backup-identity' -and $fixtureState.calls[1].LogContainer -eq 'spe-logs' -and
-        $fixtureState.calls[1].Arguments[1] -eq 'seal' -and
+        $fixtureState.calls[1].Arguments[0] -eq 'seal' -and
         $fixtureState.calls[1].Arguments[-1] -eq ('c' * 32)) 'Monthly did not seal the last checkpoint of the previous UTC month.'
     $fixtureState.points = @($fixtureState.points[0], $fixtureState.points[-1])
     $fixtureState.calls.Clear()
@@ -134,6 +157,6 @@ try {
     Assert-Test ($caught -and $fixtureState.calls.Count -eq $callCount) 'An unmounted data disk did not stop the job.'
     'PowerShell worker tests passed.'
 } finally {
-    Remove-Item -LiteralPath $app, $config, $restore -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $app, $legacyDll, $config, $restore -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture
 }

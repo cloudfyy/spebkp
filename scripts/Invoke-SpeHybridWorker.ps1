@@ -7,13 +7,17 @@ param(
     [switch] $Apply,
     [string] $ConfigDirectory = '/etc/spe-backup',
     [string] $ExpectedDataDiskDirectory,
-    [string] $ApplicationPath = (Join-Path $PSScriptRoot 'app' 'SpeBackup.dll')
+    [string] $ApplicationPath = (Join-Path $PSScriptRoot 'app' 'SpeBackup')
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($Apply -and $Operation -ne 'Restore') { throw 'Apply is only for a restore.' }
 
+if ([IO.Path]::GetExtension($ApplicationPath) -eq '.dll' -or
+    -not (Test-Path -LiteralPath $ApplicationPath -PathType Leaf)) {
+    throw 'ApplicationPath must refer to the published SpeBackup executable, not its DLL.'
+}
 $app = (Resolve-Path -LiteralPath $ApplicationPath).ProviderPath
 $configurationPath = Join-Path $ConfigDirectory 'worker.json'
 $dataDirectory = & (Join-Path $PSScriptRoot 'Get-SpeWorkerDataDirectory.ps1') -ConfigurationPath $configurationPath
@@ -52,7 +56,7 @@ if ($Operation -eq 'Restore') {
         $request.target -cnotmatch '^b![a-zA-Z0-9_-]+$') {
         throw 'Restore requires a source, a target, and exactly one checkpoint, month, or UTC timestamp.'
     }
-    $cliArgs = @($app, 'restore', '--container', $request.source, '--target-container', $request.target, "--$selection", $request[$selection])
+    $cliArgs = @('restore', '--container', $request.source, '--target-container', $request.target, "--$selection", $request[$selection])
     foreach ($option in @('path', 'into', 'conflict')) {
         if ($request.Contains($option)) { $cliArgs += "--$option", $request[$option] }
     }
@@ -67,7 +71,7 @@ if ($Operation -eq 'Restore') {
     } elseif ($request.Contains('resumeRunId')) {
         throw 'A restore request containing resumeRunId requires Apply.'
     }
-    & dotnet @cliArgs
+    & $app @cliArgs
     if ($LASTEXITCODE -ne 0) { throw "SPE restore failed (exit $LASTEXITCODE)." }
     return
 }
@@ -77,7 +81,7 @@ if ($containers.Count -eq 0 -or @($containers | Where-Object { $_ -cnotmatch '^b
     throw 'Configure at least one valid backup container ID on the worker.'
 }
 if ($Operation -eq 'Probe') {
-    & dotnet $app list --container $containers[0]
+    & $app list --container $containers[0]
     if ($LASTEXITCODE -ne 0) { throw "Worker Blob probe failed (exit $LASTEXITCODE)." }
     return
 }
