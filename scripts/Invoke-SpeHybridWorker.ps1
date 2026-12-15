@@ -87,4 +87,5 @@ if ($Operation -eq 'Probe') {
 }
 
 & (Join-Path $PSScriptRoot 'Invoke-SpeBackup.ps1') -ApplicationPath $app -ContainerId $containers `
-    -Schedule $Operation -CaptureAccess:($settings.captureAccess -eq $true) -SealPreviousUtcMonth:($Operation -eq 'Monthly')
+    -Schedule $Operation -CaptureAccess:($settings.captureAccess -eq $true) `
+    -CaptureContainerProperties:($settings.captureContainerProperties -eq $true) -SealPreviousUtcMonth:($Operation -eq 'Monthly')

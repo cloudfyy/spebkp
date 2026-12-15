@@ -8,16 +8,18 @@ using SpeBackup;
 const string usage = """
     SharePoint Embedded Backup (Azure China or Azure Global)
 
-    backup  --container ID [--full | --daily] [--capture-access]
+    backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties]
     list    --container ID
     verify  --container ID POINT
     seal    --container ID (--checkpoint ID|latest | --at UTC)
+    create-target --name NAME --container-type-id GUID [--apply]
+    restore-container-properties --container ID POINT --target-container ID [--apply]
     restore --container ID POINT --target-container ID [--path PATH] [--into PATH]
             [--conflict skip|rename|overwrite|version] [--apply [--resume RUN_ID]]
 
     POINT is exactly one of --checkpoint ID|latest, --month YYYY-MM, or --at UTC.
     UTC is an ISO 8601 timestamp ending in Z. PATH is relative to the SPE drive root.
-    Restore is a dry run unless --apply is specified.
+    Restore, restore-container-properties, and create-target are dry runs unless --apply is specified.
     Set SPE_CLOUD to china (default) or global. All service endpoints must match that cloud.
     Set SPE_LOG_DIR to override the local run log directory.
     Set SPE_LOG_CONTAINER to also upload run logs to a separate private Blob container.
@@ -45,10 +47,7 @@ try
 {
     command = Command.Parse(args);
     var ct = stop.Token;
-    var services = new AzureServices(Cloud.ForSetting(Environment.GetEnvironmentVariable("SPE_CLOUD")));
-    var storage = services.Storage();
-    logContainer = storage.Logs;
-    var archive = new Archive(storage.Objects, Format.ScopeKey(command.Container));
+    var cloud = Cloud.ForSetting(Environment.GetEnvironmentVariable("SPE_CLOUD"));
     using var http = new HttpClient(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
@@ -59,6 +58,20 @@ try
         Timeout = TimeSpan.FromMinutes(5)
     };
 
+    if (command.Provisioning is { } provisioning)
+    {
+        var targetResult = await provisioning.RunAsync(cloud,
+            token => new AzureServices(cloud).ProvisioningClientAsync(http, token), Console.Error, ct);
+        Console.WriteLine(JsonSerializer.Serialize(targetResult, Format.Json));
+        outcome = new RunOutcome(0);
+        return 0;
+    }
+
+    var services = new AzureServices(cloud);
+    var storage = services.Storage();
+    logContainer = storage.Logs;
+    var archive = new Archive(storage.Objects, Format.ScopeKey(command.Container));
+
     object result;
     switch (command.Name)
     {
@@ -67,8 +80,12 @@ try
             var backupLimits = TransferLimits.FromEnvironment(scratch);
             var source = await services.DriveAsync(http, command.Container, "BACKUP", ct);
             var point = await new BackupEngine(archive, source, scratch, Console.Error, backupLimits)
-                .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct);
-            result = new { checkpoint = point.Id, point.CapturedAt, point.Full, point.Items, hasAccessReport = point.AccessHash is not null };
+                .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct, command.CaptureContainerProperties);
+            result = new
+            {
+                checkpoint = point.Id, point.CapturedAt, point.Full, point.Items,
+                hasAccessReport = point.AccessHash is not null, hasContainerProperties = point.ContainerPropertiesHash is not null
+            };
             break;
         case "list":
             result = await archive.ListAsync(ct);
@@ -87,6 +104,12 @@ try
                 monthly.SourceCheckpoint,
                 monthly.Point.Items
             };
+            break;
+        case "restore-container-properties":
+            var propertyTargetId = command.Target ?? throw new ToolException("Container property restore needs --target-container.");
+            var (propertyPoint, properties) = await archive.ReadContainerPropertiesAsync(command.Point, ct);
+            var propertyTarget = await services.DriveAsync(http, propertyTargetId, "RESTORE", ct);
+            result = await new ContainerPropertyRestore(propertyTarget).RunAsync(propertyPoint.Id, properties, command.Apply, ct);
             break;
         case "restore":
             var targetId = command.Target ?? throw new ToolException("Restore needs --target-container.");
@@ -122,19 +145,27 @@ catch (AuthenticationFailedException)
 }
 catch (HttpRequestException)
 {
+    if (command?.Provisioning is not null)
+        return ReportFailure(FailureCategory.GraphTransfer, "Target creation could not be confirmed. Check the tenant or the reported target ID before retrying.");
     return ReportFailure(FailureCategory.GraphTransfer,
         "The Graph transfer failed. Check connectivity and retry from the last committed checkpoint or inspect the restore run.");
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested)
 {
+    if (command?.Provisioning is { Apply: true })
+        return ReportFailure(FailureCategory.Cancelled, "Target creation was interrupted. Check the tenant or the reported target ID before retrying.", exitCode: 130);
     return ReportFailure(FailureCategory.Cancelled, "Operation cancelled.", exitCode: 130);
 }
 catch (OperationCanceledException)
 {
+    if (command?.Provisioning is not null)
+        return ReportFailure(FailureCategory.Timeout, "Target creation timed out. Check the tenant or the reported target ID before retrying.");
     return ReportFailure(FailureCategory.Timeout, "A service request timed out. Check connectivity and job duration.");
 }
 catch (JsonException)
 {
+    if (command?.Provisioning is not null)
+        return ReportFailure(FailureCategory.InvalidJson, "The target creation response could not be read. Check the tenant before retrying.");
     return ReportFailure(FailureCategory.InvalidJson, "A service response or backup record is not in the expected JSON format.");
 }
 catch (IOException)
@@ -162,16 +193,20 @@ int ReportFailure(FailureCategory category, string message, int exitCode = 1, in
 
 internal sealed record Command(
     string Name, string Container, string? Target, Selection Point, bool Full, bool Daily,
-    bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId)
+    bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId,
+    TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false)
 {
     public static Command Parse(string[] args)
     {
         var (values, flags) = args[0] switch
         {
-            "backup" => (new[] { "--container" }, new[] { "--full", "--daily", "--capture-access" }),
+            "backup" => (new[] { "--container" }, new[] { "--full", "--daily", "--capture-access", "--capture-container-properties" }),
             "list" => (new[] { "--container" }, Array.Empty<string>()),
             "verify" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
+            "create-target" => (new[] { "--name", "--container-type-id" }, new[] { "--apply" }),
+            "restore-container-properties" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container" },
+                new[] { "--apply" }),
             "restore" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--path", "--into", "--conflict", "--resume" },
                 new[] { "--apply" }),
             _ => throw new ToolException("Unknown command. Run with --help for usage.")
@@ -190,17 +225,26 @@ internal sealed record Command(
                 throw new ToolException("Unknown option or missing option value. Run with --help for usage.");
         }
 
+        var apply = options.ContainsKey("--apply");
+        if (args[0] == "create-target")
+        {
+            var provisioning = TargetProvisioning.Parse(options.GetValueOrDefault("--name"), options.GetValueOrDefault("--container-type-id"), apply);
+            return new Command(args[0], "", null, new Selection(null, null, null), false, false, false,
+                null, null, ConflictMode.Skip, apply, null, provisioning);
+        }
+
         var container = options.GetValueOrDefault("--container");
         if (container is null || !Format.IsContainer(container))
             throw new ToolException("--container requires a SharePoint Embedded container ID beginning with b!.");
         var target = options.GetValueOrDefault("--target-container");
-        if (args[0] == "restore" && !Format.IsContainer(target))
+        if (args[0] is "restore" or "restore-container-properties" && !Format.IsContainer(target))
             throw new ToolException("--target-container requires an existing SPE container ID beginning with b!.");
 
         var checkpoint = options.GetValueOrDefault("--checkpoint");
         var month = options.GetValueOrDefault("--month");
         var at = options.GetValueOrDefault("--at");
-        if (args[0] is "verify" or "seal" or "restore" && new[] { checkpoint, month, at }.Count(s => s is not null) != 1)
+        if (args[0] is "verify" or "seal" or "restore" or "restore-container-properties" &&
+            new[] { checkpoint, month, at }.Count(s => s is not null) != 1)
             throw new ToolException("Choose exactly one supported point selector: --checkpoint, --month, or --at.");
         if (checkpoint is not null && checkpoint != "latest" && !Format.IsCheckpoint(checkpoint))
             throw new ToolException("--checkpoint requires a checkpoint ID from list or the literal latest.");
@@ -228,12 +272,11 @@ internal sealed record Command(
         Format.SplitPath(into);
         if (options.ContainsKey("--full") && options.ContainsKey("--daily"))
             throw new ToolException("Choose --full or --daily, not both.");
-        var apply = options.ContainsKey("--apply");
         var resume = options.GetValueOrDefault("--resume");
         if (resume is not null && (!apply || !Format.IsCheckpoint(resume)))
             throw new ToolException("--resume requires --apply and the restore run ID.");
         return new Command(args[0], container, target, new Selection(checkpoint, month, instant),
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
-            path, into, mode, apply, resume);
+            path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"));
     }
 }

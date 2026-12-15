@@ -21,14 +21,16 @@ internal interface IObjectStore
 
 internal sealed record Checkpoint(
     string Id, DateTimeOffset CapturedAt, string RootId, bool Full, int Items, string ManifestHash,
-    string? AccessHash = null, string? AccessId = null);
+    string? AccessHash = null, string? AccessId = null,
+    string? ContainerPropertiesHash = null, string? ContainerPropertiesId = null);
 
 internal sealed record Catalog(int Schema, string Cursor, Checkpoint[] Points);
 internal sealed record Head(Catalog Catalog, string ETag);
 internal sealed record Monthly(int Schema, Checkpoint Point, string SourceCheckpoint);
 internal sealed record Selection(string? Checkpoint, string? Month, DateTimeOffset? At);
 internal sealed record Snapshot(Checkpoint Point, Dictionary<string, Entry> Entries);
-internal sealed record VerifyResult(int Files, int UniqueObjects, long UniqueBytes, bool AccessReportVerified);
+internal sealed record VerifyResult(
+    int Files, int UniqueObjects, long UniqueBytes, bool AccessReportVerified, bool ContainerPropertiesVerified = false);
 
 internal sealed class Archive(IObjectStore blobs, string scope)
 {
@@ -37,6 +39,7 @@ internal sealed class Archive(IObjectStore blobs, string scope)
     private string MonthPrefix => $"monthly/{scope}/";
     private string ManifestKey(string id) => $"manifests/{scope}/{id}.jsonl";
     private string AccessKey(string id) => $"access/{scope}/{id}.json";
+    private string ContainerPropertiesKey(string id) => $"container-properties/{scope}/{id}.json";
     private static string ContentKey(string hash) => $"content/{hash[..2]}/{hash}";
 
     public async Task<Head?> ReadHeadAsync(CancellationToken ct)
@@ -60,20 +63,16 @@ internal sealed class Archive(IObjectStore blobs, string scope)
 
     public async Task<Checkpoint> CommitAsync(
         Head? previous, string root, string cursor, DateTimeOffset capturedAt, bool full,
-        int items, IEnumerable<Entry> changes, AccessAudit? access, CancellationToken ct)
+        int items, IEnumerable<Entry> changes, AccessAudit? access, CancellationToken ct, ContainerProperties? properties = null)
     {
+        if (properties is not null)
+            ValidateContainerSource(properties);
         var id = Format.NewId();
         var hash = await WriteManifestAsync(id, changes, ct);
-        string? accessHash = null;
-        if (access is not null)
-        {
-            using var body = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(access, Format.Json));
-            accessHash = Format.Hash(SHA256.HashData(body));
-            body.Position = 0;
-            if (!await blobs.PutAsync(Area.Archive, AccessKey(id), body, ifMatch: null, ct))
-                throw new ToolException("The access report key already exists.");
-        }
-        var point = new Checkpoint(id, capturedAt, root, full, items, hash, accessHash, access is null ? null : id);
+        var accessHash = access is null ? null : await WriteReportAsync(AccessKey(id), access, ct);
+        var propertiesHash = properties is null ? null : await WriteReportAsync(ContainerPropertiesKey(id), properties, ct);
+        var point = new Checkpoint(id, capturedAt, root, full, items, hash, accessHash, access is null ? null : id,
+            propertiesHash, properties is null ? null : id);
         Checkpoint[] points = previous is null ? [point] : [..previous.Catalog.Points, point];
         var catalog = new Catalog(Schema, cursor, points);
         if (!await PutJsonAsync(Area.State, HeadKey, catalog, previous?.ETag, ct))
@@ -83,10 +82,23 @@ internal sealed class Archive(IObjectStore blobs, string scope)
 
     public async Task<Snapshot> ReadSnapshotAsync(Selection selection, CancellationToken ct)
     {
+        var (points, index) = await ResolveCheckpointAsync(selection, ct);
+        return await ReplayAsync(points, index, ct);
+    }
+
+    public async Task<(Checkpoint Point, ContainerProperties Properties)> ReadContainerPropertiesAsync(Selection selection, CancellationToken ct)
+    {
+        var (points, index) = await ResolveCheckpointAsync(selection, ct);
+        var point = points[index];
+        return (point, await ReadContainerPropertiesAsync(point, ct));
+    }
+
+    private async Task<(Checkpoint[] Points, int Index)> ResolveCheckpointAsync(Selection selection, CancellationToken ct)
+    {
         if (selection.Month is { } month)
         {
             var monthly = await ReadMonthAsync(month, ct);
-            return await ReplayAsync([monthly.Point], 0, ct);
+            return ([monthly.Point], 0);
         }
         var head = await ReadHeadAsync(ct) ?? throw new ToolException("No committed checkpoints exist for this container.");
         var points = head.Catalog.Points;
@@ -97,7 +109,7 @@ internal sealed class Archive(IObjectStore blobs, string scope)
                 : Array.FindIndex(points, point => point.Id == selection.Checkpoint);
         if (index < 0)
             throw new ToolException("No committed checkpoint matches the requested point in time.");
-        return await ReplayAsync(points, index, ct);
+        return (points, index);
     }
 
     public Task<Snapshot> ReadLatestAsync(Head head, CancellationToken ct) =>
@@ -137,7 +149,12 @@ internal sealed class Archive(IObjectStore blobs, string scope)
         }
         return new
         {
-            checkpoints = (head?.Catalog.Points ?? []).Select(p => new { p.Id, p.CapturedAt, p.Full, p.Items, hasAccessReport = p.AccessHash is not null }),
+            checkpoints = (head?.Catalog.Points ?? []).Select(p => new
+            {
+                p.Id, p.CapturedAt, p.Full, p.Items,
+                hasAccessReport = p.AccessHash is not null,
+                hasContainerProperties = p.ContainerPropertiesHash is not null
+            }),
             months = months.Order(StringComparer.Ordinal)
         };
     }
@@ -212,7 +229,43 @@ internal sealed class Archive(IObjectStore blobs, string scope)
             if (Format.Hash(await SHA256.HashDataAsync(access.Content, ct)) != point.AccessHash)
                 throw new ToolException("The access report failed SHA-256 verification.");
         }
-        return new VerifyResult(files.Length, objects.Count, objects.Values.Sum(), point.AccessHash is not null);
+        if (point.ContainerPropertiesHash is not null)
+            await ReadContainerPropertiesAsync(point, ct);
+        return new VerifyResult(files.Length, objects.Count, objects.Values.Sum(), point.AccessHash is not null,
+            point.ContainerPropertiesHash is not null);
+    }
+
+    private async Task<ContainerProperties> ReadContainerPropertiesAsync(Checkpoint point, CancellationToken ct)
+    {
+        if (point.ContainerPropertiesId is not { } id || point.ContainerPropertiesHash is not { } expectedHash)
+            throw new ToolException("The selected checkpoint has no container properties. Back up with --capture-container-properties.");
+        await using var blob = await MustOpenAsync(Area.Archive, ContainerPropertiesKey(id), ct);
+        using var body = new MemoryStream();
+        await blob.Content.CopyToAsync(body, ct);
+        body.Position = 0;
+        if (Format.Hash(await SHA256.HashDataAsync(body, ct)) != expectedHash)
+            throw new ToolException("The container property record failed SHA-256 verification.");
+        body.Position = 0;
+        var properties = await ReadJsonAsync<ContainerProperties>(body, ct);
+        ValidateContainerSource(properties);
+        return properties;
+    }
+
+    private void ValidateContainerSource(ContainerProperties properties)
+    {
+        properties.Validate();
+        if (Format.ScopeKey(properties.Id) != scope)
+            throw new ToolException("The container property record does not match the backup source.");
+    }
+
+    private async Task<string> WriteReportAsync<T>(string key, T report, CancellationToken ct)
+    {
+        using var body = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(report, Format.Json));
+        var hash = Format.Hash(SHA256.HashData(body));
+        body.Position = 0;
+        if (!await blobs.PutAsync(Area.Archive, key, body, ifMatch: null, ct))
+            throw new ToolException("A backup report key already exists.");
+        return hash;
     }
 
     public Task<bool> WriteRestoreAuditAsync(string id, object audit, CancellationToken ct) =>
@@ -303,10 +356,13 @@ internal sealed class Archive(IObjectStore blobs, string scope)
     {
         if (point is null || !Format.IsCheckpoint(point.Id) || !Format.IsId(point.RootId) ||
             point.CapturedAt == default || !Format.IsHash(point.ManifestHash) || point.Items < 0 ||
-            (point.AccessHash is null) != (point.AccessId is null) ||
-            (point.AccessHash is not null && (!Format.IsHash(point.AccessHash) || !Format.IsCheckpoint(point.AccessId))))
+            !ValidReportReference(point.AccessHash, point.AccessId) ||
+            !ValidReportReference(point.ContainerPropertiesHash, point.ContainerPropertiesId))
             throw new ToolException("Invalid checkpoint record.");
     }
+
+    private static bool ValidReportReference(string? hash, string? id) =>
+        hash is null && id is null || Format.IsHash(hash) && Format.IsCheckpoint(id);
 
     private async Task<bool> PutJsonAsync<T>(Area area, string key, T value, string? ifMatch, CancellationToken ct)
     {

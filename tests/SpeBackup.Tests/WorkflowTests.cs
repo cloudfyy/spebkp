@@ -65,6 +65,42 @@ public sealed class WorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task Opt_in_container_properties_remain_verified_and_available_after_monthly_sealing()
+    {
+        const string container = "b!source";
+        var storage = new MemoryObjects();
+        var properties = new ContainerProperties(container, Guid.NewGuid(), "Demo", "Description", "active",
+            JsonSerializer.SerializeToElement(new { isOcrEnabled = false }),
+            new Dictionary<string, ContainerCustomProperty> { ["TeamCode"] = new("Blue") });
+        var archive = new Archive(storage, Format.ScopeKey(container));
+        var source = new FakeSource { ContainerMetadata = properties };
+        source.Set("cursor", File("one", "root", "One", "a"));
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
+        var earlier = await backup.RunAsync(false, false, false, default);
+        var unavailable = await Assert.ThrowsAsync<ToolException>(() =>
+            archive.ReadContainerPropertiesAsync(new Selection(earlier.Id, null, null), default));
+        Assert.Contains("no container properties", unavailable.Message);
+        var point = await backup
+            .RunAsync(false, false, false, default, captureContainerProperties: true);
+        Assert.Null(point.AccessHash);
+        var selection = new Selection(point.Id, null, null);
+        var snapshot = await archive.ReadSnapshotAsync(selection, default);
+        Assert.True((await archive.VerifyAsync(snapshot, default)).ContainerPropertiesVerified);
+        var monthly = await archive.SealAsync(snapshot, default);
+        storage.DropState();
+        var month = new Selection(null, monthly.Point.CapturedAt.UtcDateTime.ToString("yyyy-MM"), null);
+        var retained = await archive.ReadContainerPropertiesAsync(month, default);
+        Assert.Equal(monthly.Point.Id, retained.Point.Id);
+        Assert.Equal(properties.CustomProperties["TeamCode"], retained.Properties.CustomProperties["TeamCode"]);
+        Assert.Equal("active", retained.Properties.Status);
+
+        var key = Assert.Single(storage.Keys(Area.Archive, "container-properties/"));
+        storage.Replace(Area.Archive, key, "{}"u8.ToArray());
+        var error = await Assert.ThrowsAsync<ToolException>(() => archive.ReadContainerPropertiesAsync(month, default));
+        Assert.Contains("SHA-256", error.Message);
+    }
+
+    [Fact]
     public async Task An_uncommitted_manifest_is_not_selected_after_catalog_conflict()
     {
         var storage = new MemoryObjects();
@@ -410,6 +446,7 @@ public sealed class WorkflowTests : IDisposable
         private int copies;
         public int Copies => copies;
         public bool ExpireCursor { get; set; }
+        public ContainerProperties? ContainerMetadata { get; init; }
         public byte[]? LargeBytes { get; init; }
         public long? InterruptAt { get; set; }
         public List<long> Ranges { get; } = [];
@@ -447,8 +484,11 @@ public sealed class WorkflowTests : IDisposable
             }));
         }
 
-        public Task<AccessAudit> ReadAccessAsync(CancellationToken ct) =>
-            Task.FromResult(new AccessAudit(JsonSerializer.SerializeToElement(new { displayName = "Synthetic" }), []));
+        public Task<(AccessAudit? Access, ContainerProperties? Properties)> CaptureContainerAsync(
+            bool captureAccess, bool captureProperties, CancellationToken ct) =>
+            Task.FromResult<(AccessAudit?, ContainerProperties?)>((
+                captureAccess ? new AccessAudit(JsonSerializer.SerializeToElement(new { displayName = "Synthetic" }), []) : null,
+                captureProperties ? ContainerMetadata ?? throw new InvalidOperationException("No synthetic container properties.") : null));
     }
 
     private sealed class FakeTarget : ITargetDrive

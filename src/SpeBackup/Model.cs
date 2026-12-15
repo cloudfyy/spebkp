@@ -28,7 +28,8 @@ internal interface ISourceDrive
     Task<Delta> ReadDeltaAsync(string? cursor, CancellationToken ct);
     Task CopyFileAsync(Entry item, Stream destination, CancellationToken ct);
     Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct);
-    Task<AccessAudit> ReadAccessAsync(CancellationToken ct);
+    Task<(AccessAudit? Access, ContainerProperties? Properties)> CaptureContainerAsync(
+        bool captureAccess, bool captureProperties, CancellationToken ct);
 }
 
 internal sealed record AccessAudit(JsonElement Container, IReadOnlyList<JsonElement> Permissions);

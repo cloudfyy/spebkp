@@ -8,6 +8,7 @@ param(
     [ValidateSet('Hourly', 'Daily', 'Monthly')]
     [string] $Schedule,
     [switch] $CaptureAccess,
+    [switch] $CaptureContainerProperties,
     [switch] $SealPreviousUtcMonth
 )
 
@@ -44,6 +45,7 @@ foreach ($id in $ContainerId) {
     $backupArgs = @('backup', '--container', $id)
     if ($Schedule -ne 'Hourly') { $backupArgs += '--daily' }
     if ($CaptureAccess) { $backupArgs += '--capture-access' }
+    if ($CaptureContainerProperties) { $backupArgs += '--capture-container-properties' }
 
     $json = & $app @backupArgs
     if ($LASTEXITCODE -ne 0) { throw "SPE backup failed (exit $LASTEXITCODE)." }

@@ -93,6 +93,7 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 | `SPE_VAULT_URL` | HTTPS origin ending in `.vault.azure.cn` (China) or `.vault.azure.net` (Global) |
 | `SPE_BACKUP_CLIENT_ID` / `SPE_BACKUP_SECRET_NAME` | Backup application ID and its Key Vault secret **name** |
 | `SPE_RESTORE_CLIENT_ID` / `SPE_RESTORE_SECRET_NAME` | Restore application ID and its Key Vault secret **name** |
+| `SPE_PROVISION_CLIENT_ID` / `SPE_PROVISION_SECRET_NAME` | Separate provisioning application ID and its Key Vault secret **name**, only for applied `create-target` |
 | `SPE_SCRATCH_DIR` | Existing absolute path to worker-only encrypted scratch storage, outside Git |
 | `SPE_TRANSFER_CONCURRENCY` | Maximum files transferred concurrently (`1` to `8`, default `1`); can be set for each role in the worker's `environment` object |
 | `SPE_TRANSFER_MAX_BYTES` | Optional maximum sum of active file sizes in bytes, capped at the scratch volume capacity; defaults to that capacity |
@@ -140,7 +141,10 @@ lock is in the same `scratch` directory.
    `workers[].environment` outputs, including `SPE_LOG_CONTAINER`. Add
    `SPE_TENANT_ID`, the role's `SPE_*_CLIENT_ID`, and its `SPE_*_SECRET_NAME`.
    Set `backup.containers` to an array of existing source SPE IDs. Optionally
-   set `backup.captureAccess` to `true`. Include secret names, not values.
+   set `backup.captureAccess` for the access audit or
+   `backup.captureContainerProperties` for restorable container properties.
+   Both switches are boolean and default to `false`. Include secret names,
+   not values.
 6. With no jobs running, run the installer as shown in the
    [README](../README.md#deploy). It restricts access to
    `/etc/spe-backup/worker.json` and the scratch and log directories. When
@@ -178,6 +182,92 @@ jobs before changing languages. If Azure refuses to update the type, unlink
 the schedules and remove the old Runbook definitions in the approved
 maintenance window. Then deploy, publish and re-link. The publisher does
 not delete or replace non-PowerShell Runbooks.
+
+## Create a recovery target
+
+The CLI can provision an empty SPE container explicitly, independently of
+backup and restore. The container type must already be registered in the
+consuming tenant. Use a separate confidential application with Microsoft
+Graph `FileStorageContainer.Selected` application consent, container type
+`Create` permission, and the applicable activation permission. Keep its
+credential in Key Vault. Grant secret read access only to the provisioning
+operator's managed identity; do not make the provisioning secret available
+to scheduled backup or restore workers. The restore application still
+needs read and write content permissions on the target container type.
+
+Run on an authorized Azure host that can reach the private vault. For
+`--apply`, set `SPE_CLOUD`, `SPE_TENANT_ID`, `SPE_VAULT_URL`,
+`SPE_PROVISION_CLIENT_ID`, and `SPE_PROVISION_SECRET_NAME`; set
+`SPE_MI_CLIENT_ID` if using a user-assigned managed identity.
+No Blob or scratch settings are needed. Set `$app` and `$containerTypeId`
+at runtime:
+
+```powershell
+# Preview local inputs without contacting Azure or Microsoft Graph.
+& $app create-target --name 'Recovery demo' --container-type-id $containerTypeId
+
+# After reviewing the input, provision and activate one empty target.
+$created = & $app create-target --name 'Recovery demo' --container-type-id $containerTypeId --apply
+if ($LASTEXITCODE -ne 0) { throw 'Target creation was not confirmed. Check the tenant before retrying.' }
+$target = ($created | ConvertFrom-Json).targetContainerId
+```
+
+Save `$target` privately and use it with `restore --target-container`. The
+command does not restore content, settings, permissions, or sharing links.
+Creation is not idempotent and is not retried automatically. If activation
+fails, use the already-created ID shown on stderr and have an authorized
+operator [activate it](https://learn.microsoft.com/graph/api/filestoragecontainer-activate);
+do not rerun creation blindly. An inactive container can be removed by
+SharePoint after 24 hours. If the create response is lost, check the tenant
+before retrying. Keep the name and returned target ID out of shared logs
+and Git.
+
+## Back up and restore container properties
+
+Use `--capture-container-properties` to capture the container name,
+description, status, settings, and the custom property dictionary. This is
+independent of `--capture-access`: the capture does not enumerate permissions.
+For scheduled backups set `backup.captureContainerProperties` to `true` in
+the Worker configuration. The backup app needs container-type `read` in
+addition to `readContent`. The new record is SHA-256 verified and stored
+privately under `spe-archive/container-properties/`, with a reference from
+the checkpoint and its monthly seal. Checkpoints created without capture
+cannot be used for container property restore.
+
+Run the following on an authorized host with the private storage and vault
+configuration for the restore app. It needs container-type `read` and, for
+`--apply`, `write`, in addition to Graph `FileStorageContainer.Selected`.
+This command requires an existing **active** container of the same type.
+Use [target provisioning](#create-a-recovery-target) first if needed. Set
+`$app`, `$source`, `$checkpoint`, and `$target` privately at runtime:
+
+```powershell
+& $app backup --container $source --capture-container-properties
+
+# Read-only preview; review the planned fields and custom property count.
+& $app restore-container-properties --container $source --checkpoint $checkpoint --target-container $target
+
+# Apply the supported changes and verify them by reading the target back.
+& $app restore-container-properties --container $source --checkpoint $checkpoint --target-container $target --apply
+```
+
+Use the checkpoint ID returned by `backup`, or `--month` for a sealed
+checkpoint with captured properties. Keep the target quiescent between
+preview and apply. The plan reports field names and counts, not custom
+property names or values. The supported updates are name, a saved description,
+OCR, enabling versioning, increasing a known major-version limit, and
+adding or updating literal custom property values and searchability. The tool
+does not disable versioning, lower the version limit, alter pattern tokens
+that control redirects, or delete target-only custom properties. It does not
+change the source status, apply labels, grant permissions, or restore files.
+
+Graph can apply the main and custom property updates separately. If an
+update fails or cannot be verified, inspect the target and preview again
+before retrying. Verify the [custom property list](https://learn.microsoft.com/graph/api/filestoragecontainer-list-customproperty?view=graph-rest-1.0)
+and [update](https://learn.microsoft.com/graph/api/filestoragecontainer-update-customproperty?view=graph-rest-1.0)
+APIs in the selected tenant before relying on them, especially in Azure China.
+Permission and API errors are not treated as empty property sets. Keep these
+records out of Git and shared logs.
 
 ## Manual backup and restore
 

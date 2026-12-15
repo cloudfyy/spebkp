@@ -8,14 +8,42 @@ using Azure.Core;
 
 namespace SpeBackup;
 
-internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential credential, string container)
+internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential credential, string? container)
     : ISourceDrive, ITargetDrive
 {
     private const int ChunkSize = 32 * 320 * 1024;
     private const string ItemFields = "id,name,parentReference,folder,file,deleted,size,eTag,cTag,lastModifiedDateTime";
-    private readonly string drive = $"drives/{Segment(container)}";
-    private readonly string storage = $"storage/fileStorage/containers/{Segment(container)}";
+    private const string ContainersPath = "storage/fileStorage/containers";
+    private string drive => $"drives/{ContainerSegment()}";
+    private string storage => $"{ContainersPath}/{ContainerSegment()}";
     private long throttleUntil;
+
+    public async Task<(string Id, string Status)> CreateTargetAsync(string displayName, Guid typeId, CancellationToken ct)
+    {
+        using var response = await SendGraphAsync(HttpMethod.Post, Endpoint(ContainersPath), ct,
+            () => JsonContent.Create(new { displayName, containerTypeId = typeId }));
+        if (response.StatusCode != HttpStatusCode.Created)
+            throw new ToolException($"Could not confirm creation of the SPE recovery target (HTTP {(int)response.StatusCode}). Check the tenant for an existing result and verify the registered container type and Create permission before retrying.");
+        var created = await ReadObjectAsync(response, ct);
+        var id = Text(created, "id");
+        var status = Text(created, "status");
+        if (id is null || !Format.IsContainer(id) || status is not ("inactive" or "active") ||
+            !Guid.TryParse(Text(created, "containerTypeId"), out var returnedType) || returnedType != typeId)
+            throw new ToolException("Graph returned an unexpected recovery target result. Check the tenant before repeating creation.");
+        return (id, status);
+    }
+
+    public async Task ActivateTargetAsync(string id, CancellationToken ct)
+    {
+        if (!Format.IsContainer(id))
+            throw new ToolException("The recovery target ID is invalid.");
+        using var response = await SendGraphAsync(HttpMethod.Post, Endpoint($"{ContainersPath}/{Segment(id)}/activate"), ct);
+        if (response.StatusCode != HttpStatusCode.NoContent)
+            throw new ToolException($"The SPE recovery target was created but activation failed (HTTP {(int)response.StatusCode}). Activate the reported container ID before restoring; do not repeat creation.");
+    }
+
+    private string ContainerSegment() =>
+        container is not null ? Segment(container) : throw new ToolException("This operation requires an existing SPE container.");
 
     public async Task<Delta> ReadDeltaAsync(string? cursor, CancellationToken ct)
     {
@@ -122,9 +150,72 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return metadata;
     }
 
-    public async Task<AccessAudit> ReadAccessAsync(CancellationToken ct)
+    public async Task<(AccessAudit? Access, ContainerProperties? Properties)> CaptureContainerAsync(
+        bool captureAccess, bool captureProperties, CancellationToken ct)
     {
         var properties = await GetObjectAsync(storage, "read container properties", ct);
+        var metadata = captureProperties ? await ReadContainerPropertiesAsync(properties, ct) : null;
+        var audit = captureAccess ? new AccessAudit(properties, await ReadContainerPermissionsAsync(ct)) : null;
+        return (audit, metadata);
+    }
+
+    public async Task<ContainerProperties> ReadContainerPropertiesAsync(CancellationToken ct) =>
+        await ReadContainerPropertiesAsync(await GetObjectAsync(storage, "read container properties", ct), ct);
+
+    public async Task PatchContainerPropertiesAsync(Dictionary<string, object> changes, CancellationToken ct)
+    {
+        using var response = await SendGraphAsync(HttpMethod.Patch, Endpoint(storage), ct, () => JsonContent.Create(changes));
+        Require(response, "update container properties", HttpStatusCode.OK);
+    }
+
+    public async Task PatchCustomPropertiesAsync(Dictionary<string, ContainerCustomProperty> changes, CancellationToken ct)
+    {
+        var body = changes.ToDictionary(pair => pair.Key, pair => new { pair.Value.Value, pair.Value.IsSearchable });
+        using var response = await SendGraphAsync(HttpMethod.Patch, Endpoint($"{storage}/customProperties"), ct,
+            () => JsonContent.Create(body));
+        Require(response, "update custom properties; earlier container updates may already have applied", HttpStatusCode.OK);
+    }
+
+    private async Task<ContainerProperties> ReadContainerPropertiesAsync(JsonElement properties, CancellationToken ct)
+    {
+        var id = RequiredId(properties);
+        if (id != container || !Guid.TryParse(Text(properties, "containerTypeId"), out var typeId) || typeId == Guid.Empty ||
+            Text(properties, "displayName") is not { } displayName || Text(properties, "status") is not { } status)
+            throw new ToolException("Graph returned invalid or mismatched container properties.");
+        var settings = Property(properties, "settings");
+        var description = Property(properties, "description");
+        if (description.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String))
+            throw new ToolException("Graph returned an invalid container description.");
+
+        var custom = await GetObjectAsync($"{storage}/customProperties", "read container custom properties", ct);
+        var values = new Dictionary<string, ContainerCustomProperty>(StringComparer.Ordinal);
+        foreach (var field in custom.EnumerateObject())
+        {
+            if (field.Name.StartsWith("@odata.", StringComparison.Ordinal) && field.Name != "@odata.nextLink")
+                continue;
+            var value = Property(field.Value, "value");
+            if (field.Name.StartsWith('@') || value.ValueKind != JsonValueKind.String || value.GetString() is not { } text ||
+                !values.TryAdd(field.Name, new ContainerCustomProperty(text, CustomFlag(field.Value, "isSearchable"),
+                    CustomFlag(field.Value, "isPatternToken"))))
+                throw new ToolException("Graph did not return a complete, valid custom property dictionary.");
+        }
+
+        var result = new ContainerProperties(id, typeId, displayName,
+            description.ValueKind == JsonValueKind.String ? description.GetString() : null, status,
+            settings.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? null : settings, values);
+        result.Validate();
+        return result;
+    }
+
+    private static bool CustomFlag(JsonElement property, string name) => Property(property, name).ValueKind switch
+    {
+        JsonValueKind.True => true,
+        JsonValueKind.False or JsonValueKind.Undefined => false,
+        _ => throw new ToolException("Graph returned an invalid custom property flag.")
+    };
+
+    private async Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct)
+    {
         var url = Endpoint($"{storage}/permissions");
         var seen = new HashSet<Uri>();
         var permissions = new List<JsonElement>();
@@ -135,7 +226,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             var page = await ReadObjectAsync(response, ct);
             permissions.AddRange(ReadArray(page, "value").EnumerateArray());
             if (Text(page, "@odata.nextLink") is not { } link)
-                return new AccessAudit(properties, permissions);
+                return permissions;
             url = GraphLink(link);
         }
         throw new ToolException("Graph returned a repeated permissions page link.");

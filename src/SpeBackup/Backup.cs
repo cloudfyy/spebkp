@@ -7,7 +7,8 @@ internal sealed class CursorExpiredException : Exception;
 internal sealed class BackupEngine(
     Archive archive, ISourceDrive source, ScratchDisk scratch, TextWriter diagnostics, TransferLimits? limits = null)
 {
-    public async Task<Checkpoint> RunAsync(bool full, bool daily, bool captureAccess, CancellationToken ct)
+    public async Task<Checkpoint> RunAsync(
+        bool full, bool daily, bool captureAccess, CancellationToken ct, bool captureContainerProperties = false)
     {
         var head = await archive.ReadHeadAsync(ct);
         var previous = head is not null && !full ? await archive.ReadLatestAsync(head, ct) : null;
@@ -67,8 +68,9 @@ internal sealed class BackupEngine(
         EntryTree.Build(delta.RootId, after);
         var materialized = previous is null || daily;
         var changes = materialized ? after.Values : Changes(before, after);
-        var access = captureAccess ? await source.ReadAccessAsync(ct) : null;
-        return await archive.CommitAsync(head, delta.RootId, delta.Cursor, capturedAt, materialized, after.Count, changes, access, ct);
+        (AccessAudit? access, ContainerProperties? properties) = captureAccess || captureContainerProperties
+            ? await source.CaptureContainerAsync(captureAccess, captureContainerProperties, ct) : (null, null);
+        return await archive.CommitAsync(head, delta.RootId, delta.Cursor, capturedAt, materialized, after.Count, changes, access, ct, properties);
     }
 
     private static Dictionary<string, Entry> ApplyDelta(Dictionary<string, Entry> before, Delta delta)

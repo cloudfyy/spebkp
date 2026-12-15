@@ -71,6 +71,7 @@ try {
         dataDiskDirectory = '/mnt/spe data'
         backup = @{
             containers = @('b!source')
+            captureContainerProperties = $true
             environment = $environment + @{
                 SPE_MI_CLIENT_ID = 'backup-identity'
                 SPE_BACKUP_CLIENT_ID = 'backup-app'
@@ -109,8 +110,9 @@ try {
     $fixtureState.calls.Clear()
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Daily -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
     Assert-Test ($fixtureState.calls.Count -eq 2 -and $fixtureState.calls[0].Arguments[0] -eq 'backup' -and
-        '--daily' -in $fixtureState.calls[0].Arguments -and $fixtureState.calls[1].Arguments[0] -eq 'verify') `
-        'The daily backup and verification did not dispatch to the executable.'
+        '--daily' -in $fixtureState.calls[0].Arguments -and '--capture-container-properties' -in $fixtureState.calls[0].Arguments -and
+        '--capture-access' -notin $fixtureState.calls[0].Arguments -and $fixtureState.calls[1].Arguments[0] -eq 'verify') `
+        'The daily backup and verification did not dispatch with independent container property capture.'
 
     $now = [DateTimeOffset]::UtcNow
     $thisMonth = [DateTimeOffset]::new($now.Year, $now.Month, 1, 0, 0, 0, [TimeSpan]::Zero)

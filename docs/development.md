@@ -103,8 +103,11 @@ Restore points capture observed current file bytes, folder structure, size,
 ETags, and last-modified metadata, not a transactional snapshot of a live
 drive. The tool does not copy native SharePoint version history, item-level
 permissions, sharing links, sensitivity labels, custom columns, or
-system-managed timestamps. It does not create containers or restore their
-settings. Provision and authorize a replacement container before using it.
+system-managed timestamps. File restore does not create containers or change
+their settings. Use the separate opt-in [target provisioning command](./configuration.md#create-a-recovery-target)
+or provide an existing authorized target. An opt-in
+[container property capture and restore](./configuration.md#back-up-and-restore-container-properties)
+handles supported metadata separately, without replaying access grants.
 
 Sensitivity-labeled files can restrict app-only writes. After process failure,
 backup resumes from the last committed checkpoint, not a saved Graph page.
@@ -147,8 +150,28 @@ and [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-crea
       Limit concurrency and scratch space, respect Graph throttling, and send
       chunks for each individual upload in order.
 
-### Full SPE disaster recovery (evaluate separately)
+### SPE disaster recovery requirements
 
-- [ ] Assess opt-in automatic provisioning of a replacement SPE container.
-- [ ] Assess backup and recovery of native SharePoint version history.
-- [ ] Assess restoring item permissions and sharing links without broadening access.
+- [x] Add opt-in provisioning of a replacement SPE container without changing
+      normal restore or replaying access grants.
+- [x] Complete container property backup, including `customProperties`. Apply
+      supported properties and settings during restore; preserve read-only
+      properties such as status for audit.
+- [ ] Capture the required container-level owner, manager, writer, and reader
+      assignments. Restore grants only after validating identity mappings and
+      receiving explicit approval.
+- [ ] Back up native SharePoint file version history, including intermediate
+      versions, and restore versions in order where supported.
+- [ ] Capture creation and modification authors and times, and custom column
+      values. Restore supported writable fields; retain system-managed values
+      for audit.
+- [ ] Capture only unique, non-inherited item permissions and sharing settings.
+      Restore approved grants and recreate supported sharing links without
+      broadening access or reusing the original link credentials.
+- [ ] Capture and reapply Purview sensitivity labels where supported. Verify
+      endpoint availability in Azure China and report unsupported operations.
+
+Validate Graph v1.0 capabilities and permissions for each cloud before
+implementing these tasks. Keep existing folder and current-file restore
+working for older backups. Do not treat captured metadata as successfully
+restored when an operation is unsupported.

@@ -58,7 +58,13 @@ internal sealed class AzureServices(Cloud cloud)
             logs is null ? null : service.GetBlobContainerClient(logs));
     }
 
-    public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct)
+    public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct) =>
+        new(http, cloud, await GraphCredentialAsync(role, ct), container);
+
+    public async Task<GraphDrive> ProvisioningClientAsync(HttpClient http, CancellationToken ct) =>
+        new(http, cloud, await GraphCredentialAsync("PROVISION", ct), container: null);
+
+    private async Task<TokenCredential> GraphCredentialAsync(string role, CancellationToken ct)
     {
         var tenant = GuidValue("SPE_TENANT_ID");
         var app = GuidValue($"SPE_{role}_CLIENT_ID");
@@ -70,11 +76,10 @@ internal sealed class AzureServices(Cloud cloud)
         var secret = (await vault.GetSecretAsync(secretName, cancellationToken: ct)).Value;
         if (string.IsNullOrEmpty(secret.Value))
             throw new ToolException("The configured Key Vault secret is empty.");
-        var credential = new ClientSecretCredential(tenant, app, secret.Value, new ClientSecretCredentialOptions
+        return new ClientSecretCredential(tenant, app, secret.Value, new ClientSecretCredentialOptions
         {
             AuthorityHost = cloud.Authority
         });
-        return new GraphDrive(http, cloud, credential, container);
     }
 
     public static ScratchDisk GetScratchDisk()
