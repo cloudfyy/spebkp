@@ -95,10 +95,13 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 | `SPE_RESTORE_CLIENT_ID` / `SPE_RESTORE_SECRET_NAME` | Restore application ID and its Key Vault secret **name** |
 | `SPE_SCRATCH_DIR` | Existing absolute path to worker-only encrypted scratch storage, outside Git |
 
-The worker script sets its scratch and log directories to
-`/var/lib/spe-backup/scratch` and `/var/lib/spe-backup/logs`. Scratch files are
-opened exclusively with delete-on-close. The data disk must fit the largest
-individual file as well as retained logs.
+Set the optional top-level `dataDiskDirectory` in `worker.local.json` to the
+mounted data disk path. For example, add `"dataDiskDirectory": "/mnt/spe-data"`
+alongside the existing `backup` and `restore` keys. Omit it to keep
+`/var/lib/spe-backup`. Use an existing Linux mount path, not a symbolic link.
+The installer and Runbooks fail if the disk is not mounted. The worker uses
+`scratch` and `logs` under that mount for transfers and local logs; the job
+lock is in the same `scratch` directory.
 
 ## Install the worker
 
@@ -122,10 +125,11 @@ individual file as well as retained logs.
    connectivity, and the extension's OS dependencies. Approve only required
    package and extension HTTPS destinations.
 4. Identify the data disk at LUN 0 (typically `/dev/disk/azure/scsi1/lun0`).
-   Initialize it **only if confirmed empty and new**. Mount it at
-   `/var/lib/spe-backup` by UUID and keep it worker-only. Transfer the
+   Initialize it **only if confirmed empty and new**. Mount it by UUID at
+   the configured data directory and keep it worker-only. Transfer the
    [published .NET payload](../README.md#build) and the
    [installer](../scripts/Install-SpeHybridWorker.sh),
+   [data disk resolver](../scripts/Get-SpeWorkerDataDirectory.ps1),
    [worker script](../scripts/Invoke-SpeHybridWorker.ps1), and
    [backup script](../scripts/Invoke-SpeBackup.ps1) to the same staging
    directory on the VM. Name the published subdirectory `spe-backup`.
@@ -139,7 +143,9 @@ individual file as well as retained logs.
    [README](../README.md#deploy). It restricts access to
    `/etc/spe-backup/worker.json` and the scratch and log directories. When
    upgrading an existing worker, update both roles with `SPE_LOG_CONTAINER`
-   and reinstall the CLI and worker scripts.
+   and reinstall the CLI and worker scripts, then republish the Runbooks.
+   To switch mount paths, pause and drain jobs first. Keep or migrate the
+   existing scratch and log directories before resuming the schedules.
 
 ## Publish runbooks and schedules
 
@@ -215,6 +221,25 @@ exactly one of `checkpoint`, `month`, or `at`. Optional fields are `path`,
 `into`, and `conflict`. Keep only the active request on the worker. Start
 `spe-restore` on `spe-linux` with `Mode` empty to preview, then with exactly
 `apply` to proceed after review. Restore is never scheduled.
+
+## Resumable downloads
+
+Backup downloads from SPE and restore downloads from archive Blob Storage use
+sequential 8 MiB ranges for files larger than 8 MiB. Rerun the same backup
+or restore against the same source and data disk to continue from the last
+confirmed range if the source version still matches. If Graph does not offer
+ranges, the CLI reports the fallback and uses a complete-file download.
+
+The worker keeps partial bytes and progress markers in `scratch/downloads`
+under `dataDiskDirectory`. They can contain source data. Keep that directory
+worker-only, encrypted, and outside Git. Successful transfers remove their
+partial bytes and markers. Failed runs can retain partial files; allow disk
+space for them and clean up abandoned transfers only while workers are idle.
+Changing the mount without moving the scratch files starts new downloads.
+
+Backup catalog commits still happen only after a successful batch. Restore
+still verifies complete file hashes before upload and defaults to preview;
+this feature does not resume a restore job or a Graph upload session.
 
 ## Run logs
 

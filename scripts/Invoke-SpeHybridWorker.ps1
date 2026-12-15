@@ -6,6 +6,7 @@ param(
     [string] $Operation,
     [switch] $Apply,
     [string] $ConfigDirectory = '/etc/spe-backup',
+    [string] $ExpectedDataDiskDirectory,
     [string] $ApplicationPath = (Join-Path $PSScriptRoot 'app' 'SpeBackup.dll')
 )
 
@@ -14,7 +15,12 @@ $PSNativeCommandUseErrorActionPreference = $false
 if ($Apply -and $Operation -ne 'Restore') { throw 'Apply is only for a restore.' }
 
 $app = (Resolve-Path -LiteralPath $ApplicationPath).ProviderPath
-$config = Get-Content -Raw -LiteralPath (Join-Path $ConfigDirectory 'worker.json') |
+$configurationPath = Join-Path $ConfigDirectory 'worker.json'
+$dataDirectory = & (Join-Path $PSScriptRoot 'Get-SpeWorkerDataDirectory.ps1') -ConfigurationPath $configurationPath
+if ($PSBoundParameters.ContainsKey('ExpectedDataDiskDirectory') -and $dataDirectory -cne $ExpectedDataDiskDirectory) {
+    throw 'The worker data disk directory changed after the Runbook acquired its lock.'
+}
+$config = Get-Content -Raw -LiteralPath $configurationPath |
     ConvertFrom-Json -AsHashtable -DateKind String
 $role = if ($Operation -eq 'Restore') { 'restore' } else { 'backup' }
 $settings = $config[$role]
@@ -33,8 +39,8 @@ foreach ($key in $keys) {
     if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) { throw "Missing required runtime setting $key." }
     [Environment]::SetEnvironmentVariable($key, $value, 'Process')
 }
-$env:SPE_SCRATCH_DIR = '/var/lib/spe-backup/scratch'
-$env:SPE_LOG_DIR = '/var/lib/spe-backup/logs'
+$env:SPE_SCRATCH_DIR = "$dataDirectory/scratch"
+$env:SPE_LOG_DIR = "$dataDirectory/logs"
 
 if ($Operation -eq 'Restore') {
     $request = Get-Content -Raw -LiteralPath (Join-Path $ConfigDirectory 'restore.json') |

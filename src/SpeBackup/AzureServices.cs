@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using Azure;
 using Azure.Core;
@@ -76,24 +77,12 @@ internal sealed class AzureServices(Cloud cloud)
         return new GraphDrive(http, cloud, credential, container);
     }
 
-    public static Func<Stream> ScratchFiles()
+    public static ScratchDisk GetScratchDisk()
     {
         var fullPath = ProtectedDirectory(Required("SPE_SCRATCH_DIR"), "SPE_SCRATCH_DIR");
         if (!Directory.Exists(fullPath))
             throw new ToolException("SPE_SCRATCH_DIR must be an existing directory on protected storage.");
-        return () =>
-        {
-            var options = new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.ReadWrite,
-                Share = FileShare.None,
-                Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose
-            };
-            if (!OperatingSystem.IsWindows())
-                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            return new FileStream(Path.Combine(fullPath, $"spe-{Format.NewId()}.tmp"), options);
-        };
+        return new ScratchDisk(fullPath);
     }
 
     public static string ProtectedDirectory(string path, string setting)
@@ -149,6 +138,25 @@ internal sealed class AzureObjects(BlobContainerClient state, BlobContainerClien
         {
             return null;
         }
+    }
+
+    public async Task<RangeSource> OpenRangesAsync(Area area, string key, CancellationToken ct)
+    {
+        var blob = Container(area).GetBlobClient(key);
+        var properties = (await blob.GetPropertiesAsync(cancellationToken: ct)).Value;
+        return new RangeSource(blob.Uri.AbsoluteUri, properties.ETag.ToString(), properties.ContentLength, async (offset, buffer, token) =>
+        {
+            var response = await blob.DownloadStreamingAsync(new BlobDownloadOptions
+            {
+                Range = new HttpRange(offset, buffer.Length),
+                Conditions = new BlobRequestConditions { IfMatch = properties.ETag }
+            }, token);
+            await using var body = response.Value.Content;
+            if (response.GetRawResponse().Status != 206 || response.Value.Details.ETag != properties.ETag ||
+                !ContentRangeHeaderValue.TryParse(response.Value.Details.ContentRange, out var range))
+                throw new ToolException("Azure Blob Storage did not return partial content from the expected version.");
+            await RangeSource.ReadBodyAsync(body, range, offset, buffer, properties.ContentLength, token);
+        });
     }
 
     public async Task<bool> PutAsync(Area area, string key, Stream body, string? ifMatch, CancellationToken ct)

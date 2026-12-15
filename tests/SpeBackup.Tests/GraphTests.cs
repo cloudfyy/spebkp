@@ -83,6 +83,100 @@ public sealed class GraphTests
         Assert.Contains("changed", error.Message);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Ranged_download_refreshes_an_expired_link_and_requires_the_requested_range(bool correctRange)
+    {
+        var renewed = new Uri(Transfer, "/renewed");
+        using var client = Client(
+            request => Metadata(request, Transfer),
+            request =>
+            {
+                CheckDownload(request, Transfer);
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            },
+            request => Metadata(request, renewed),
+            request =>
+            {
+                CheckDownload(request, renewed);
+                return new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent("abc"u8.ToArray())
+                    {
+                        Headers = { ContentRange = correctRange ? new ContentRangeHeaderValue(2, 4, 10) : new ContentRangeHeaderValue(3, 5, 10) }
+                    }
+                };
+            });
+        var source = await Drive(client).OpenFileRangesAsync(new Entry("sample", ItemKind.File, "root", "Demo", 10, "\"initial\""), default);
+        var bytes = new byte[3];
+        if (correctRange)
+        {
+            await source.ReadAsync(2, bytes, default);
+            Assert.Equal("abc", Encoding.UTF8.GetString(bytes));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<ToolException>(() => source.ReadAsync(2, bytes, default));
+        }
+
+        static HttpResponseMessage Metadata(HttpRequestMessage request, Uri url)
+        {
+            AssertGraph(request, "/v1.0/drives/b%21fixture/items/sample");
+            Assert.Null(request.Headers.Range);
+            return Json($$"""{"id":"sample","size":10,"eTag":"\"initial\"","@microsoft.graph.downloadUrl":"{{url}}"}""");
+        }
+
+        static void CheckDownload(HttpRequestMessage request, Uri url)
+        {
+            Assert.Equal(url, request.RequestUri);
+            Assert.Null(request.Headers.Authorization);
+            Assert.Equal("bytes=2-4", request.Headers.Range?.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task Range_ignored_by_the_transfer_host_falls_back_to_a_verified_whole_file_download()
+    {
+        var bytes = new byte[ScratchDisk.RangeSize + 1];
+        bytes[^1] = 42;
+        using var client = Client(
+            _ => Json($$"""{"id":"sample","size":{{bytes.Length}},"eTag":"\"initial\"","@microsoft.graph.downloadUrl":"{{Transfer}}"}"""),
+            request =>
+            {
+                Assert.NotNull(request.Headers.Range);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("not a range"u8.ToArray()) };
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/sample/content");
+                return new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = Transfer } };
+            },
+            request =>
+            {
+                Assert.Null(request.Headers.Range);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+            },
+            _ => Json($$"""{"id":"sample","size":{{bytes.Length}},"eTag":"\"initial\""}"""));
+        var drive = Drive(client);
+        var item = new Entry("sample", ItemKind.File, "root", "Demo", bytes.Length, "\"initial\"");
+        var directory = Directory.CreateTempSubdirectory("spe-range-fallback-");
+        try
+        {
+            using var diagnostics = new StringWriter();
+            await using var file = await new ScratchDisk(directory.FullName).DownloadAsync(
+                item.Size, (destination, ct) => drive.CopyFileAsync(item, destination, ct),
+                ct => drive.OpenFileRangesAsync(item, ct), diagnostics, default);
+            Assert.Equal(Format.Hash(SHA256.HashData(bytes)), Format.Hash(await SHA256.HashDataAsync(file.Content)));
+            Assert.Contains("Downloading the complete file instead", diagnostics.ToString());
+            Assert.Empty(directory.GetFiles("*.part", SearchOption.AllDirectories));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task Small_create_fails_on_conflict_and_large_upload_sends_exact_unauthenticated_ranges()
     {

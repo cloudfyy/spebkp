@@ -45,7 +45,14 @@ function Invoke-WebRequest {
 
 function Test-Path {
     param([string] $LiteralPath, [string] $PathType)
-    $PathType -eq 'Leaf' -and $LiteralPath -in @('/usr/bin/flock', '/usr/bin/pwsh', '/opt/spe-backup/Invoke-SpeHybridWorker.ps1')
+    $PathType -eq 'Leaf' -and $LiteralPath -in @('/usr/bin/flock', '/usr/bin/pwsh', '/opt/spe-backup/Invoke-SpeHybridWorker.ps1',
+        '/opt/spe-backup/Get-SpeWorkerDataDirectory.ps1')
+}
+
+function /opt/spe-backup/Get-SpeWorkerDataDirectory.ps1 {
+    param([string] $ConfigurationPath)
+    Assert-Test ($ConfigurationPath -eq '/etc/spe-backup/worker.json') 'Wrong worker configuration path.'
+    '/mnt/spe data'
 }
 
 function /usr/bin/flock {
@@ -89,7 +96,9 @@ Assert-Test ($fixture.launches.Count -eq 6) 'Invalid restore mode launched a wor
 $fixture.exitCode = 75
 Assert-Failure { & $launchers['spe-backup-hourly'] } 'holds the worker lock'
 $lastLaunch = $fixture.launches[-1]
-Assert-Test (($lastLaunch[0..3] -join ' ') -eq '-n -E 75 /var/lib/spe-backup/scratch/worker.lock') 'Wrong worker lock arguments.'
+$diskIndex = [Array]::IndexOf($lastLaunch, '-ExpectedDataDiskDirectory')
+Assert-Test (($lastLaunch[0..2] -join ' ') -eq '-n -E 75' -and $lastLaunch[3] -eq '/mnt/spe data/scratch/worker.lock' -and
+    $diskIndex -ge 0 -and $lastLaunch[$diskIndex + 1] -eq '/mnt/spe data') 'The worker lock and CLI did not receive the same data disk.'
 $fixture.exitCode = 1
 Assert-Failure { & $launchers['spe-backup-daily'] } 'operation failed (exit 1)'
 'PowerShell Runbook publication and launcher tests passed.'

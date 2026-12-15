@@ -7,7 +7,16 @@ New-Item -ItemType Directory -Path $fixture | Out-Null
 $app = Join-Path $fixture 'SpeBackup.dll'
 $config = Join-Path $fixture 'worker.json'
 $restore = Join-Path $fixture 'restore.json'
-$fixtureState = @{ calls = [Collections.Generic.List[object]]::new(); points = @() }
+$fixtureState = @{ calls = [Collections.Generic.List[object]]::new(); points = @(); mounted = $true }
+
+function /usr/bin/realpath {
+    $global:LASTEXITCODE = 0
+    $args[-1]
+}
+
+function /usr/bin/mountpoint {
+    $global:LASTEXITCODE = if ($fixtureState.mounted) { 0 } else { 1 }
+}
 
 function dotnet {
     $fixtureState.calls.Add([pscustomobject]@{
@@ -15,6 +24,7 @@ function dotnet {
         Identity = $env:SPE_MI_CLIENT_ID
         LogContainer = $env:SPE_LOG_CONTAINER
         LogDirectory = $env:SPE_LOG_DIR
+        ScratchDirectory = $env:SPE_SCRATCH_DIR
     })
     $global:LASTEXITCODE = 0
     switch ($args[1]) {
@@ -39,6 +49,7 @@ try {
         SPE_VAULT_URL = 'https://vault.example.invalid'
     }
     $workerConfig = @{
+        dataDiskDirectory = '/mnt/spe data'
         backup = @{
             containers = @('b!source')
             environment = $environment + @{
@@ -59,11 +70,12 @@ try {
     @{ source = 'b!source'; target = 'b!target'; at = '2000-01-01T00:00:00Z'; path = 'A folder/Note.txt' } |
         ConvertTo-Json | Set-Content -LiteralPath $restore
 
-    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -ConfigDirectory $fixture -ApplicationPath $app
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -ConfigDirectory $fixture -ApplicationPath $app `
+        -ExpectedDataDiskDirectory '/mnt/spe data'
     $preview = $fixtureState.calls[0]
     Assert-Test ($preview.Identity -eq 'restore-identity' -and '--apply' -notin $preview.Arguments) 'Restore preview used the wrong identity or enabled writes.'
-    Assert-Test ($preview.LogContainer -eq 'spe-logs' -and $preview.LogDirectory -eq '/var/lib/spe-backup/logs') `
-        'Restore did not pass both log destinations to the CLI.'
+    Assert-Test ($preview.LogContainer -eq 'spe-logs' -and $preview.LogDirectory -eq '/mnt/spe data/logs' -and
+        $preview.ScratchDirectory -eq '/mnt/spe data/scratch') 'Restore did not use the configured data disk.'
     Assert-Test ('A folder/Note.txt' -in $preview.Arguments -and '2000-01-01T00:00:00Z' -in $preview.Arguments) 'Restore input did not survive argument binding.'
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Restore -Apply -ConfigDirectory $fixture -ApplicationPath $app
     Assert-Test ('--apply' -in $fixtureState.calls[1].Arguments) 'Confirmed restore did not pass --apply.'
@@ -94,10 +106,22 @@ try {
     Assert-Test ($caught -and $fixtureState.calls.Count -eq 1) 'Monthly selected a checkpoint outside the requested month.'
 
     $workerConfig.backup.environment.Remove('SPE_LOG_CONTAINER')
+    $workerConfig.Remove('dataDiskDirectory')
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
     Assert-Test ($null -eq $fixtureState.calls[-1].LogContainer -and $fixtureState.calls[-1].LogDirectory -eq '/var/lib/spe-backup/logs') `
         'A legacy worker configuration did not retain local-only logging.'
+
+    $fixtureState.mounted = $false
+    $callCount = $fixtureState.calls.Count
+    $caught = $false
+    try {
+        & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app
+    } catch {
+        if ($_.Exception.Message -notmatch 'data disk directory is not mounted') { throw }
+        $caught = $true
+    }
+    Assert-Test ($caught -and $fixtureState.calls.Count -eq $callCount) 'An unmounted data disk did not stop the job.'
     'PowerShell worker tests passed.'
 } finally {
     Remove-Item -LiteralPath $app, $config, $restore -ErrorAction SilentlyContinue

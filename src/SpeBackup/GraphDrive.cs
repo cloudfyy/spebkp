@@ -54,17 +54,71 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
 
     public async Task CopyFileAsync(Entry item, Stream destination, CancellationToken ct)
     {
-        if (item.ETag is null && item.CTag is null)
-            throw new ToolException("Graph did not supply a content or item ETag for a source file.");
+        SourceVersion(item);
         using (var response = await OpenFileAsync(item.Id, ct))
         {
             await using var body = await response.Content.ReadAsStreamAsync(ct);
             await body.CopyToAsync(destination, ct);
         }
-        var metadata = await GetObjectAsync($"{drive}/items/{Segment(item.Id)}?$select=id,eTag,cTag,size", "recheck the source file", ct);
+        await ReadMatchingSourceAsync(item, includeDownloadUrl: false, ct);
+    }
+
+    public async Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct)
+    {
+        var version = SourceVersion(item);
+        var download = await ReadDownloadUrlAsync(ct);
+        return new RangeSource($"spe/{cloud.Graph.IdnHost}/{container}/{item.Id}", version, item.Size, ReadAsync,
+            async token => { await ReadMatchingSourceAsync(item, includeDownloadUrl: false, token); });
+
+        async Task<Uri> ReadDownloadUrlAsync(CancellationToken token)
+        {
+            var metadata = await ReadMatchingSourceAsync(item, includeDownloadUrl: true, token);
+            if (Text(metadata, "@microsoft.graph.downloadUrl") is not { } link)
+                throw new RangeDownloadUnavailableException();
+            return Uri.TryCreate(link, UriKind.Absolute, out var url)
+                ? TransferLink(url)
+                : throw new ToolException("Graph returned an invalid file download URL.");
+        }
+
+        async Task ReadAsync(long offset, Memory<byte> buffer, CancellationToken token)
+        {
+            var range = new RangeHeaderValue(offset, offset + buffer.Length - 1);
+            using var response = await OpenTransferAsync(download, range, token);
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone)
+            {
+                download = await ReadDownloadUrlAsync(token);
+                using var renewed = await OpenTransferAsync(download, range, token);
+                await CopyRangeAsync(renewed, offset, buffer, token);
+            }
+            else
+            {
+                await CopyRangeAsync(response, offset, buffer, token);
+            }
+        }
+
+        async Task CopyRangeAsync(HttpResponseMessage response, long offset, Memory<byte> buffer, CancellationToken token)
+        {
+            if (response.StatusCode == HttpStatusCode.OK)
+                throw new RangeDownloadUnavailableException();
+            Require(response, "download a source file byte range", HttpStatusCode.PartialContent);
+            await using var body = await response.Content.ReadAsStreamAsync(token);
+            await RangeSource.ReadBodyAsync(body, response.Content.Headers.ContentRange, offset, buffer, item.Size, token);
+        }
+    }
+
+    private static string SourceVersion(Entry item) =>
+        item.ETag is { } etag ? $"etag:{etag}" :
+        item.CTag is { } ctag ? $"ctag:{ctag}" :
+        throw new ToolException("Graph did not supply a content or item ETag for a source file.");
+
+    private async Task<JsonElement> ReadMatchingSourceAsync(Entry item, bool includeDownloadUrl, CancellationToken ct)
+    {
+        var fields = includeDownloadUrl ? "id,eTag,cTag,size,@microsoft.graph.downloadUrl" : "id,eTag,cTag,size";
+        var metadata = await GetObjectAsync($"{drive}/items/{Segment(item.Id)}?$select={fields}", "recheck the source file", ct);
         var unchanged = item.ETag is not null ? Text(metadata, "eTag") == item.ETag : Text(metadata, "cTag") == item.CTag;
-        if (!unchanged || Number(metadata, "size") != item.Size)
+        if (RequiredId(metadata) != item.Id || !unchanged || Number(metadata, "size") != item.Size)
             throw new ToolException("A source file changed while it was being copied. Retry without advancing the checkpoint.");
+        return metadata;
     }
 
     public async Task<AccessAudit> ReadAccessAsync(CancellationToken ct)
@@ -200,23 +254,40 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     private async Task<HttpResponseMessage> OpenFileAsync(string id, CancellationToken ct)
     {
         var response = await SendGraphAsync(HttpMethod.Get, Endpoint($"{drive}/items/{Segment(id)}/content"), ct);
-        for (var redirects = 0; ; redirects++)
+        response = await FollowDownloadRedirectsAsync(response, range: null, ct);
+        if (response.StatusCode == HttpStatusCode.OK)
+            return response;
+        using (response)
+            throw new ToolException($"Graph could not return file bytes (HTTP {(int)response.StatusCode}).");
+    }
+
+    private async Task<HttpResponseMessage> OpenTransferAsync(Uri url, RangeHeaderValue range, CancellationToken ct)
+    {
+        var response = await SendTransferAsync(url, range, ct);
+        return await FollowDownloadRedirectsAsync(response, range, ct);
+    }
+
+    private async Task<HttpResponseMessage> FollowDownloadRedirectsAsync(
+        HttpResponseMessage response, RangeHeaderValue? range, CancellationToken ct)
+    {
+        for (var redirects = 0; (int)response.StatusCode is 301 or 302 or 303 or 307 or 308; redirects++)
         {
-            if (response.StatusCode == HttpStatusCode.OK)
-                return response;
             Uri next;
             using (response)
             {
-                if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308) ||
-                    response.Headers.Location is not { } location)
+                if (response.Headers.Location is not { } location)
                     throw new ToolException($"Graph could not return file bytes (HTTP {(int)response.StatusCode}).");
                 if (redirects == 4)
                     throw new ToolException("File download exceeded the allowed number of redirects.");
                 next = TransferLink(location);
             }
-            response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, next), retryable: true, ct);
+            response = await SendTransferAsync(next, range, ct);
         }
+        return response;
     }
+
+    private Task<HttpResponseMessage> SendTransferAsync(Uri url, RangeHeaderValue? range, CancellationToken ct) =>
+        SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url) { Headers = { Range = range } }, retryable: true, ct);
 
     private async Task<JsonElement> GetObjectAsync(string path, string operation, CancellationToken ct)
     {

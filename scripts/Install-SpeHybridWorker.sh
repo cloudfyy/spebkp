@@ -17,14 +17,15 @@ test -r "$publish/SpeBackup.dll" &&
     test -r "$config" || { echo "Published application or worker configuration is incomplete." >&2; exit 1; }
 test -x /usr/bin/pwsh && command -v dotnet >/dev/null ||
     { echo "Install PowerShell 7.5+ at /usr/bin/pwsh and the .NET 10 runtime first." >&2; exit 1; }
-mountpoint -q /var/lib/spe-backup ||
-    { echo "Mount the dedicated scratch disk at /var/lib/spe-backup first." >&2; exit 1; }
+data_dir=$(/usr/bin/pwsh -NoLogo -NoProfile -NonInteractive \
+    -File "$source_dir/Get-SpeWorkerDataDirectory.ps1" -ConfigurationPath "$config")
 
 install -d -o root -g root -m 0755 /opt/spe-backup /opt/spe-backup/app
 install -d -o root -g "$worker_group" -m 0750 /etc/spe-backup
-install -d -o "$worker_user" -g "$worker_group" -m 0700 /var/lib/spe-backup/scratch /var/lib/spe-backup/logs
+install -d -o "$worker_user" -g "$worker_group" -m 0700 "$data_dir/scratch" "$data_dir/logs"
 install -o root -g "$worker_group" -m 0640 -- "$config" /etc/spe-backup/worker.json
-install -o root -g root -m 0644 -- "$source_dir/Invoke-SpeBackup.ps1" "$source_dir/Invoke-SpeHybridWorker.ps1" /opt/spe-backup/
+install -o root -g root -m 0644 -- "$source_dir/Get-SpeWorkerDataDirectory.ps1" \
+    "$source_dir/Invoke-SpeBackup.ps1" "$source_dir/Invoke-SpeHybridWorker.ps1" /opt/spe-backup/
 cp -r --no-preserve=mode,ownership -- "$publish/." /opt/spe-backup/app/
 chmod -R u=rwX,go=rX /opt/spe-backup/app
 echo "Installed the CLI and worker scripts. Run the Automation probe before linking schedules."

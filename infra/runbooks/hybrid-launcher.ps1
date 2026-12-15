@@ -20,15 +20,17 @@ if ($operation -ceq 'Restore' -and $Mode -ceq 'apply') {
 
 $flock = '/usr/bin/flock'
 $pwsh = '/usr/bin/pwsh'
+$resolveDataDisk = '/opt/spe-backup/Get-SpeWorkerDataDirectory.ps1'
 $worker = '/opt/spe-backup/Invoke-SpeHybridWorker.ps1'
-foreach ($file in @($flock, $pwsh, $worker)) {
+foreach ($file in @($flock, $pwsh, $resolveDataDisk, $worker)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         throw 'Run this Runbook on a Linux Hybrid Worker with the SPE tool installed.'
     }
 }
 
-& $flock -n -E 75 '/var/lib/spe-backup/scratch/worker.lock' `
-    $pwsh -NoLogo -NoProfile -NonInteractive -File $worker -Operation $operation @workerOptions
+$dataDirectory = & $resolveDataDisk -ConfigurationPath '/etc/spe-backup/worker.json'
+& $flock -n -E 75 "$dataDirectory/scratch/worker.lock" `
+    $pwsh -NoLogo -NoProfile -NonInteractive -File $worker -ExpectedDataDiskDirectory $dataDirectory -Operation $operation @workerOptions
 if ($LASTEXITCODE -eq 75) {
     throw 'Another SPE job holds the worker lock. Retry after it completes.'
 }

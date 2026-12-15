@@ -4,7 +4,7 @@ namespace SpeBackup;
 
 internal sealed class CursorExpiredException : Exception;
 
-internal sealed class BackupEngine(Archive archive, ISourceDrive source, Func<Stream> scratch, TextWriter diagnostics)
+internal sealed class BackupEngine(Archive archive, ISourceDrive source, ScratchDisk scratch, TextWriter diagnostics)
 {
     public async Task<Checkpoint> RunAsync(bool full, bool daily, bool captureAccess, CancellationToken ct)
     {
@@ -39,14 +39,16 @@ internal sealed class BackupEngine(Archive archive, ISourceDrive source, Func<St
                 after[item.Id] = item with { Sha256 = old.Sha256 };
                 continue;
             }
-            await using var file = scratch();
-            await source.CopyFileAsync(item, file, ct);
+            await using var download = await scratch.DownloadAsync(
+                item.Size, (destination, token) => source.CopyFileAsync(item, destination, token),
+                token => source.OpenFileRangesAsync(item, token), diagnostics, ct);
+            var file = download.Content;
             if (file.Length != item.Size)
                 throw new ToolException("Source file length changed during backup. No checkpoint was published; retry the run.");
-            file.Position = 0;
             var hash = Format.Hash(await SHA256.HashDataAsync(file, ct));
             file.Position = 0;
             await archive.StoreContentAsync(hash, file, ct);
+            download.RemoveOnClose();
             after[item.Id] = item with { Sha256 = hash };
         }
         EntryTree.Build(delta.RootId, after);

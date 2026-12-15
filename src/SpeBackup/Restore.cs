@@ -9,7 +9,7 @@ internal sealed record RestoreSummary(
     string Checkpoint, bool Applied, string? RunId, int FoldersCreated, int FoldersReused,
     int FilesCreated, int FilesRenamed, int FilesReplaced, int FilesSkipped, int FilesVerified);
 
-internal sealed class RestoreEngine(Archive archive, ITargetDrive target, Func<Stream> scratch, TextWriter diagnostics)
+internal sealed class RestoreEngine(Archive archive, ITargetDrive target, ScratchDisk? scratch, TextWriter diagnostics)
 {
     public async Task<RestoreSummary> RunAsync(
         Snapshot snapshot, string targetContainer, string? path, string? into, ConflictMode mode, bool apply, CancellationToken ct)
@@ -19,6 +19,8 @@ internal sealed class RestoreEngine(Archive archive, ITargetDrive target, Func<S
         var planned = Summarize(snapshot.Point.Id, steps, applied: false, runId: null, verified: 0);
         if (!apply)
             return planned;
+        if (scratch is null)
+            throw new ToolException("Applied restores require a protected scratch directory.");
 
         var runId = Format.NewId();
         if (!await archive.WriteRestoreAuditAsync($"{runId}-started", new
@@ -51,17 +53,17 @@ internal sealed class RestoreEngine(Archive archive, ITargetDrive target, Func<S
                 case RestoreAction.RenameFile:
                 case RestoreAction.ReplaceFile:
                     var entry = step.File ?? throw new ToolException("Missing file in restore plan.");
-                    await using (var buffer = scratch())
+                    await using (var download = await archive.DownloadVerifiedAsync(entry, scratch, diagnostics, ct))
                     {
-                        await archive.CopyVerifiedAsync(entry, buffer, ct);
                         var current = step.Action == RestoreAction.ReplaceFile
                             ? step.Current ?? throw new ToolException("Missing target file in conditional restore plan.")
                             : null;
-                        var written = await target.WriteFileAsync(parentId, step.Name, current, buffer, ct);
+                        var written = await target.WriteFileAsync(parentId, step.Name, current, download.Content, ct);
                         if (written.Kind != ItemKind.File || written.Size != entry.Size ||
                             await target.HashFileAsync(written.Id, ct) != entry.Sha256)
                             throw new ToolException("A written target file failed verification. Inspect the incomplete restore run.");
                         verified.Add((entry.Id, written.Id));
+                        download.RemoveOnClose();
                     }
                     break;
             }

@@ -62,7 +62,7 @@ try
     switch (command.Name)
     {
         case "backup":
-            var scratch = AzureServices.ScratchFiles();
+            var scratch = AzureServices.GetScratchDisk();
             var source = await services.DriveAsync(http, command.Container, "BACKUP", ct);
             var point = await new BackupEngine(archive, source, scratch, Console.Error)
                 .RunAsync(command.Full, command.Daily, command.CaptureAccess, ct);
@@ -89,10 +89,9 @@ try
         case "restore":
             var targetId = command.Target ?? throw new ToolException("Restore needs --target-container.");
             var restorePoint = await archive.ReadSnapshotAsync(command.Point, ct);
-            var buffer = command.Apply ? AzureServices.ScratchFiles() :
-                () => throw new ToolException("A restore preview cannot open scratch files.");
+            var disk = command.Apply ? AzureServices.GetScratchDisk() : null;
             var target = await services.DriveAsync(http, targetId, "RESTORE", ct);
-            result = await new RestoreEngine(archive, target, buffer, Console.Error).RunAsync(
+            result = await new RestoreEngine(archive, target, disk, Console.Error).RunAsync(
                 restorePoint, targetId, command.Path, command.Into, command.Conflict, command.Apply, ct);
             break;
         default:

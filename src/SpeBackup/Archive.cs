@@ -14,6 +14,7 @@ internal sealed record BlobRead(Stream Content, string ETag, long Length) : IAsy
 internal interface IObjectStore
 {
     Task<BlobRead?> OpenAsync(Area area, string key, CancellationToken ct);
+    Task<RangeSource> OpenRangesAsync(Area area, string key, CancellationToken ct);
     Task<bool> PutAsync(Area area, string key, Stream body, string? ifMatch, CancellationToken ct);
     IAsyncEnumerable<string> ListAsync(Area area, string prefix, CancellationToken ct);
 }
@@ -156,17 +157,35 @@ internal sealed class Archive(IObjectStore blobs, string scope)
         }
     }
 
-    public async Task CopyVerifiedAsync(Entry item, Stream destination, CancellationToken ct)
+    public async Task<LocalDownload> DownloadVerifiedAsync(Entry item, ScratchDisk scratch, TextWriter diagnostics, CancellationToken ct)
     {
         var hash = item.Sha256 ?? throw new ToolException("Snapshot file has no checksum.");
-        await using var blob = await MustOpenAsync(Area.Archive, ContentKey(hash), ct);
-        if (blob.Length != item.Size)
-            throw new ToolException("Backup content has the wrong length.");
-        await blob.Content.CopyToAsync(destination, ct);
-        destination.Position = 0;
-        if (destination.Length != item.Size || Format.Hash(await SHA256.HashDataAsync(destination, ct)) != hash)
-            throw new ToolException("Backup content failed SHA-256 verification; it was not uploaded.");
-        destination.Position = 0;
+        var key = ContentKey(hash);
+        var download = await scratch.DownloadAsync(item.Size, async (destination, token) =>
+        {
+            await using var blob = await MustOpenAsync(Area.Archive, key, token);
+            if (blob.Length != item.Size)
+                throw new ToolException("Backup content has the wrong length.");
+            await blob.Content.CopyToAsync(destination, token);
+        }, token => blobs.OpenRangesAsync(Area.Archive, key, token), diagnostics, ct);
+        var ready = false;
+        try
+        {
+            var content = download.Content;
+            if (content.Length != item.Size || Format.Hash(await SHA256.HashDataAsync(content, ct)) != hash)
+            {
+                download.RemoveOnClose();
+                throw new ToolException("Backup content failed SHA-256 verification; it was not uploaded.");
+            }
+            content.Position = 0;
+            ready = true;
+            return download;
+        }
+        finally
+        {
+            if (!ready)
+                await download.DisposeAsync();
+        }
     }
 
     public async Task<VerifyResult> VerifyAsync(Snapshot snapshot, CancellationToken ct)

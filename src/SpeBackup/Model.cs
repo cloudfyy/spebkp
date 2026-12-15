@@ -27,6 +27,7 @@ internal interface ISourceDrive
 {
     Task<Delta> ReadDeltaAsync(string? cursor, CancellationToken ct);
     Task CopyFileAsync(Entry item, Stream destination, CancellationToken ct);
+    Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct);
     Task<AccessAudit> ReadAccessAsync(CancellationToken ct);
 }
 

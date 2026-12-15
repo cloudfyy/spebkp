@@ -7,8 +7,13 @@ using Xunit;
 
 namespace SpeBackup.Tests;
 
-public sealed class WorkflowTests
+public sealed class WorkflowTests : IDisposable
 {
+    private readonly DirectoryInfo scratchDirectory = Directory.CreateTempSubdirectory("spe-workflow-");
+    private ScratchDisk Disk => new(scratchDirectory.FullName);
+
+    public void Dispose() => scratchDirectory.Delete(recursive: true);
+
     [Fact]
     public async Task Incremental_replays_moves_and_deletions_without_copying_unchanged_bytes()
     {
@@ -17,7 +22,7 @@ public sealed class WorkflowTests
         var source = new FakeSource();
         source.Set("cursor-1", Folder("old", "root", "Old"), Folder("stay", "root", "Stay"),
             File("drop", "old", "Drop.txt", "a"), File("move", "old", "Move.txt", "a"), File("same", "stay", "Same.txt", "a"));
-        var backup = new BackupEngine(archive, source, Buffer, TextWriter.Null);
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
         var baseline = await backup.RunAsync(false, false, false, default);
         Assert.True(baseline.Full);
         Assert.Single(storage.Keys(Area.Archive, "content/"));
@@ -41,7 +46,7 @@ public sealed class WorkflowTests
         var storage = new MemoryObjects();
         var archive = new Archive(storage, "scope");
         var source = new FakeSource();
-        var backup = new BackupEngine(archive, source, Buffer, TextWriter.Null);
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
         source.Set("cursor-1", File("initial", "root", "Initial.txt", "a"));
         await backup.RunAsync(false, false, false, default);
         source.ExpireCursor = true;
@@ -64,7 +69,7 @@ public sealed class WorkflowTests
         var storage = new MemoryObjects();
         var archive = new Archive(storage, "scope");
         var source = new FakeSource();
-        var backup = new BackupEngine(archive, source, Buffer, TextWriter.Null);
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
         source.Set("cursor-1", File("one", "root", "One", "a"));
         var original = await backup.RunAsync(false, false, false, default);
         storage.RejectNextHeadWrite = true;
@@ -84,13 +89,13 @@ public sealed class WorkflowTests
         var source = new FakeSource();
         source.Set("cursor-1", Folder("dir", "root", "Demo"), File("file", "dir", "Note.txt", "b"),
             File("other", "dir", "Other.txt", "a"));
-        await new BackupEngine(archive, source, Buffer, TextWriter.Null).RunAsync(false, false, false, default);
+        await new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default);
         var snapshot = await archive.ReadSnapshotAsync(new Selection("latest", null, null), default);
         var target = new FakeTarget();
         var targetDir = await target.CreateFolderAsync("target", "Demo", default);
         using (var original = new MemoryStream("original"u8.ToArray()))
             await target.WriteFileAsync(targetDir.Id, "Note.txt", null, original, default);
-        var restore = new RestoreEngine(archive, target, Buffer, TextWriter.Null);
+        var restore = new RestoreEngine(archive, target, Disk, TextWriter.Null);
 
         var preview = await restore.RunAsync(snapshot, "b!test", "Demo/Note.txt", null, ConflictMode.Skip, false, default);
         Assert.False(preview.Applied);
@@ -115,11 +120,11 @@ public sealed class WorkflowTests
         var archive = new Archive(storage, "scope");
         var source = new FakeSource();
         source.Set("cursor-1", File("file", "root", "Note", "a"));
-        await new BackupEngine(archive, source, Buffer, TextWriter.Null).RunAsync(false, false, false, default);
+        await new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default);
         var snapshot = await archive.ReadSnapshotAsync(new Selection("latest", null, null), default);
         storage.Replace(Area.Archive, Assert.Single(storage.Keys(Area.Archive, "content/")), "x"u8.ToArray());
         var target = new FakeTarget();
-        var restore = new RestoreEngine(archive, target, Buffer, TextWriter.Null);
+        var restore = new RestoreEngine(archive, target, Disk, TextWriter.Null);
         await Assert.ThrowsAsync<ToolException>(
             () => restore.RunAsync(snapshot, "b!test", null, null, ConflictMode.Skip, true, default));
         Assert.Equal(0, target.Writes);
@@ -133,7 +138,7 @@ public sealed class WorkflowTests
         var archive = new Archive(storage, "scope");
         var source = new FakeSource();
         source.Set("cursor-1", File("file", "root", "Note", "a"));
-        var backup = new BackupEngine(archive, source, Buffer, TextWriter.Null);
+        var backup = new BackupEngine(archive, source, Disk, TextWriter.Null);
         var baseline = await backup.RunAsync(false, false, false, default);
         source.Set("cursor-2");
         var daily = await backup.RunAsync(false, true, false, default);
@@ -144,13 +149,81 @@ public sealed class WorkflowTests
         Assert.Equal(1, source.Copies);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Backup_resumes_a_range_only_when_the_source_version_still_matches(bool changed)
+    {
+        var bytes = LargeFile();
+        var entry = new Entry("file", ItemKind.File, "root", "Demo", bytes.Length, "\"v1\"");
+        var archive = new Archive(new MemoryObjects(), "scope");
+        var source = new FakeSource { LargeBytes = bytes, InterruptAt = ScratchDisk.RangeSize };
+        source.Set("cursor", entry);
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default));
+        Assert.Equal(new long[] { 0, ScratchDisk.RangeSize }, source.Ranges);
+        Assert.Null(await archive.ReadHeadAsync(default));
+        var partial = Assert.Single(scratchDirectory.GetFiles("*.part", SearchOption.AllDirectories));
+        await using (var uncommitted = partial.Open(FileMode.Append))
+            await uncommitted.WriteAsync("uncommitted data"u8.ToArray());
+
+        if (changed)
+        {
+            bytes[0] = (byte)'b';
+            source.Set("cursor", entry with { ETag = "\"v2\"" });
+        }
+        source.InterruptAt = null;
+        source.Ranges.Clear();
+        var point = await new BackupEngine(archive, source, Disk, TextWriter.Null).RunAsync(false, false, false, default);
+        Assert.Equal(changed ? [0L, ScratchDisk.RangeSize] : new long[] { ScratchDisk.RangeSize }, source.Ranges);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        Assert.Equal(Format.Hash(SHA256.HashData(bytes)), snapshot.Entries[entry.Id].Sha256);
+        Assert.Empty(scratchDirectory.GetFiles("*.part", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task Restore_only_uploads_verified_bytes_after_resuming_an_archive_range()
+    {
+        var bytes = LargeFile();
+        var hash = Format.Hash(SHA256.HashData(bytes));
+        var entry = new Entry("file", ItemKind.File, "root", "Demo", bytes.Length, Sha256: hash);
+        var objects = new MemoryObjects { InterruptAt = ScratchDisk.RangeSize };
+        var archive = new Archive(objects, "scope");
+        using (var file = new MemoryStream(bytes))
+            await archive.StoreContentAsync(hash, file, default);
+        var point = await archive.CommitAsync(null, "root", "cursor", DateTimeOffset.UtcNow, true, 1, [entry], null, default);
+        var snapshot = await archive.ReadSnapshotAsync(new Selection(point.Id, null, null), default);
+        var target = new FakeTarget();
+
+        await Assert.ThrowsAsync<IOException>(() => new RestoreEngine(archive, target, Disk, TextWriter.Null)
+            .RunAsync(snapshot, "b!target", null, null, ConflictMode.Skip, true, default));
+        Assert.Equal(0, target.Writes);
+        Assert.Equal(new long[] { 0, ScratchDisk.RangeSize }, objects.Ranges);
+
+        objects.InterruptAt = null;
+        objects.Ranges.Clear();
+        var result = await new RestoreEngine(archive, target, Disk, TextWriter.Null)
+            .RunAsync(snapshot, "b!target", null, null, ConflictMode.Skip, true, default);
+        Assert.Equal(ScratchDisk.RangeSize, Assert.Single(objects.Ranges));
+        Assert.Equal(1, result.FilesVerified);
+        Assert.Equal(hash, Format.Hash(SHA256.HashData(Encoding.UTF8.GetBytes(Assert.Single(target.Files).Value))));
+        Assert.Empty(scratchDirectory.GetFiles("*.part", SearchOption.AllDirectories));
+    }
+
+    private static byte[] LargeFile()
+    {
+        var bytes = new byte[ScratchDisk.RangeSize + 7];
+        Array.Fill(bytes, (byte)'a');
+        bytes[^1] = (byte)'z';
+        return bytes;
+    }
+
     private static Entry Folder(string id, string parent, string name) =>
         new(id, ItemKind.Folder, parent, name);
 
     private static Entry File(string id, string parent, string name, string bytes) =>
         new(id, ItemKind.File, parent, name, bytes.Length, $"\"{id}-{bytes}\"", bytes);
-
-    private static Stream Buffer() => new MemoryStream();
 
     private sealed class FakeSource : ISourceDrive
     {
@@ -158,6 +231,9 @@ public sealed class WorkflowTests
         public string? LastCursor { get; private set; }
         public int Copies { get; private set; }
         public bool ExpireCursor { get; set; }
+        public byte[]? LargeBytes { get; init; }
+        public long? InterruptAt { get; set; }
+        public List<long> Ranges { get; } = [];
 
         public void Set(string cursor, params Entry[] entries) => delta = new("root", cursor, entries.ToDictionary(item => item.Id));
 
@@ -173,6 +249,20 @@ public sealed class WorkflowTests
         {
             Copies++;
             await destination.WriteAsync(Encoding.UTF8.GetBytes(item.CTag ?? throw new InvalidOperationException()), ct);
+        }
+
+        public Task<RangeSource> OpenFileRangesAsync(Entry item, CancellationToken ct)
+        {
+            var bytes = LargeBytes ?? throw new InvalidOperationException("Unexpected ranged source download.");
+            var version = item.ETag ?? throw new InvalidOperationException("The synthetic ranged file must have a version.");
+            return Task.FromResult(new RangeSource(item.Id, version, bytes.Length, (offset, buffer, _) =>
+            {
+                Ranges.Add(offset);
+                if (offset == InterruptAt)
+                    throw new IOException("Synthetic transfer interruption.");
+                bytes.AsMemory((int)offset, buffer.Length).CopyTo(buffer);
+                return Task.CompletedTask;
+            }));
         }
 
         public Task<AccessAudit> ReadAccessAsync(CancellationToken ct) =>
@@ -215,10 +305,25 @@ public sealed class WorkflowTests
     {
         private readonly Dictionary<(Area Area, string Key), (byte[] Bytes, string ETag)> items = [];
         public bool RejectNextHeadWrite { get; set; }
+        public long? InterruptAt { get; set; }
+        public List<long> Ranges { get; } = [];
 
         public Task<BlobRead?> OpenAsync(Area area, string key, CancellationToken ct) =>
             Task.FromResult(items.TryGetValue((area, key), out var blob)
                 ? new BlobRead(new MemoryStream(blob.Bytes), blob.ETag, blob.Bytes.Length) : null);
+
+        public Task<RangeSource> OpenRangesAsync(Area area, string key, CancellationToken ct)
+        {
+            var (bytes, etag) = items[(area, key)];
+            return Task.FromResult(new RangeSource(key, etag, bytes.Length, (offset, buffer, _) =>
+            {
+                Ranges.Add(offset);
+                if (offset == InterruptAt)
+                    throw new IOException("Synthetic transfer interruption.");
+                bytes.AsMemory((int)offset, buffer.Length).CopyTo(buffer);
+                return Task.CompletedTask;
+            }));
+        }
 
         public async Task<bool> PutAsync(Area area, string key, Stream body, string? ifMatch, CancellationToken ct)
         {
