@@ -5,39 +5,8 @@ using Azure.Identity;
 using Azure.Storage.Blobs;
 using SpeBackup;
 
-const string usage = """
-    SharePoint Embedded Backup (Azure China or Azure Global)
-
-    backup  --container ID [--full | --daily] [--capture-access] [--capture-container-properties]
-            [--capture-file-metadata] [--capture-file-versions]
-    list    --container ID
-    verify  --container ID POINT
-    inspect-container-access --container ID POINT
-    compare-container-access --container ID POINT --target-container ID --identity-map FILE [--verify-target-identities]
-    list-file-versions --container ID POINT --path PATH
-    seal    --container ID (--checkpoint ID|latest | --at UTC)
-    create-target --name NAME --container-type-id GUID [--apply]
-    restore-container-properties --container ID POINT --target-container ID [--apply]
-    restore-file-metadata --container ID POINT --target-container ID --restore-run RUN_ID [--apply]
-    restore-file-version --container ID POINT --path PATH --version-id ID
-                         --target-container ID --into PATH [--apply [--resume RUN_ID]]
-    restore --container ID POINT --target-container ID [--path PATH] [--into PATH]
-            [--conflict skip|rename|overwrite|version] [--apply [--resume RUN_ID]]
-
-    POINT is exactly one of --checkpoint ID|latest, --month YYYY-MM, or --at UTC.
-    UTC is an ISO 8601 timestamp ending in Z. PATH is relative to the SPE drive root.
-    All restore and create-target commands are dry runs unless --apply is specified.
-    Set SPE_CLOUD to china (default) or global. All service endpoints must match that cloud.
-    Set SPE_LOG_DIR to override the local run log directory.
-    Set SPE_LOG_CONTAINER to also upload run logs to a separate private Blob container.
-    Set SPE_TRANSFER_CONCURRENCY (1-8) and SPE_TRANSFER_MAX_BYTES to limit active file transfers.
-    """;
-
-if (args.Length == 0 || args is ["--help"] or ["-h"])
-{
-    Console.WriteLine(usage);
-    return 0;
-}
+if (CliHelp.WriteInformation(args, Console.Out, Console.Error) is { } informationExitCode)
+    return informationExitCode;
 
 using var stop = new CancellationTokenSource();
 ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
@@ -247,36 +216,19 @@ internal sealed record Command(
 {
     public static Command Parse(string[] args)
     {
-        var (values, flags) = args[0] switch
-        {
-            "backup" => (new[] { "--container" },
-                new[] { "--full", "--daily", "--capture-access", "--capture-container-properties", "--capture-file-metadata", "--capture-file-versions" }),
-            "list" => (new[] { "--container" }, Array.Empty<string>()),
-            "verify" or "inspect-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
-            "compare-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--identity-map" },
-                new[] { "--verify-target-identities" }),
-            "list-file-versions" => (new[] { "--container", "--checkpoint", "--month", "--at", "--path" }, Array.Empty<string>()),
-            "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
-            "create-target" => (new[] { "--name", "--container-type-id" }, new[] { "--apply" }),
-            "restore-container-properties" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container" },
-                new[] { "--apply" }),
-            "restore-file-metadata" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--restore-run" },
-                new[] { "--apply" }),
-            "restore-file-version" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--path", "--into", "--version-id", "--resume" },
-                new[] { "--apply" }),
-            "restore" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--path", "--into", "--conflict", "--resume" },
-                new[] { "--apply" }),
-            _ => throw new ToolException("Unknown command. Run with --help for usage.")
-        };
+        var syntax = CliHelp.FindCommand(args.FirstOrDefault())
+            ?? throw new ToolException("Unknown command. Run with --help for usage.");
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 1; i < args.Length; i++)
         {
             var key = args[i];
             if (options.ContainsKey(key))
                 throw new ToolException("An option was specified more than once.");
-            if (flags.Contains(key))
+            var option = syntax.Options.FirstOrDefault(option => option.Name == key);
+            if (option is System.CommandLine.Option<bool>)
                 options.Add(key, "");
-            else if (values.Contains(key) && i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            else if (option is System.CommandLine.Option<string> && i + 1 < args.Length &&
+                !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 options.Add(key, args[++i]);
             else
                 throw new ToolException("Unknown option or missing option value. Run with --help for usage.");

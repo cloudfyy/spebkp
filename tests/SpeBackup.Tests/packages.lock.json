@@ -202,6 +202,11 @@
           "System.Memory.Data": "10.0.3"
         }
       },
+      "System.CommandLine": {
+        "type": "Transitive",
+        "resolved": "2.0.6",
+        "contentHash": "10CL/VxB7N5FXP5mJD5aROrfyT7g3VIk0GH9DaSR3/QlD0q+GzRD+3+HnicYI1f391IZZ41vC5t+i62NjvEbDg=="
+      },
       "System.IO.Hashing": {
         "type": "Transitive",
         "resolved": "10.0.3",
@@ -263,7 +268,8 @@
           "Azure.Identity": "[1.21.0, )",
           "Azure.Security.KeyVault.Secrets": "[4.8.0, )",
           "Azure.Storage.Blobs": "[12.29.1, )",
-          "Serilog": "[4.3.0, )"
+          "Serilog": "[4.3.0, )",
+          "System.CommandLine": "[2.0.6, )"
         }
       }
     }

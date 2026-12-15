@@ -574,6 +574,15 @@ Set `$app` to the published `SpeBackup` executable (`SpeBackup.exe` on
 Windows) and define `$source`, `$target`, and `$checkpoint` at runtime.
 
 ```powershell
+& $app --help             # List the commands
+& $app backup --help      # Show descriptions and required options for backup
+& $app help restore       # Same as restore --help
+& $app --version          # Show the executable build version
+```
+
+Help and version output require no cloud configuration or credentials.
+
+```powershell
 & $app backup --container $source
 & $app backup --container $source --daily
 & $app list --container $source
