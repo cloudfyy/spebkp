@@ -44,12 +44,48 @@ dotnet restore .\SpeBackup.slnx --locked-mode
 dotnet test .\SpeBackup.slnx -c Release --no-restore -warnaserror
 pwsh -NoProfile -File .\tests\automation\Test-WorkerScripts.ps1
 pwsh -NoProfile -File .\tests\automation\Test-Runbook.ps1
+pwsh -NoProfile -File .\tests\automation\Test-PrivacyCheck.ps1
 ```
 
 Tests use synthetic data and fake Azure and Graph services. The tests do not
 authenticate to cloud resources. Before production use, validate app
 permissions, delta and transfer endpoints, large-file behavior, and recovery
 times with a test container in the selected cloud.
+
+## Before committing
+
+The [repository privacy rules](../AGENTS.md) apply to every commit, including
+documentation. With Git and PowerShell 7.5 or later, enable the versioned
+pre-commit hook in each clone:
+
+```powershell
+git config --local core.hooksPath .githooks
+git hook run pre-commit
+```
+
+On Unix, make [pre-commit](../.githooks/pre-commit) executable with
+`chmod +x .githooks/pre-commit` before enabling it. If the clone already uses
+hooks, integrate the check rather than replacing those hooks. The Git setting
+is local to each clone.
+
+After staging the intended files, run the same check manually when needed:
+
+```powershell
+pwsh -NoProfile -File ./scripts/Test-StagedPrivacy.ps1
+```
+
+The check reads staged filenames and file bytes, not unstaged edits. It
+blocks common credentials and private identifiers, sensitive file types,
+binary or non-UTF-8 files, and files over 4 MiB. It reports categories
+without printing names or matching values. Correct or unstage flagged files;
+do not bypass the hook.
+
+To check your known customer names, domains, or other private literals,
+set `SPE_PRIVACY_DENYLIST_FILE` to an absolute path to a private UTF-8 file
+outside the repository, with one term per line. Matching is case-insensitive.
+The list is not required for generic checks, but a configured list must be
+readable. Automated checks cannot recognize every name; also review the
+staged diff privately before committing.
 
 ## Recovery boundaries
 

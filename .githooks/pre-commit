@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+exec pwsh -NoLogo -NoProfile -NonInteractive -File "$root/scripts/Test-StagedPrivacy.ps1"
