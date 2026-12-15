@@ -388,6 +388,29 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     public Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct) =>
         ReadCollectionAsync($"{storage}/permissions", "read container-scoped permissions", ct);
 
+    public async Task<TargetUserState> ReadTargetUserStateAsync(Guid id, CancellationToken ct)
+    {
+        if (id == Guid.Empty)
+            throw new ToolException("A target directory lookup requires a nonempty Entra user ID.");
+        using var response = await SendGraphAsync(HttpMethod.Get, Endpoint($"users/{id:D}?$select=id,accountEnabled,userType"), ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return TargetUserState.NotFound;
+        Require(response, "verify a mapped target directory user", HttpStatusCode.OK);
+        var user = await ReadObjectAsync(response, ct);
+        var enabled = Property(user, "accountEnabled");
+        if (!Guid.TryParseExact(Text(user, "id"), "D", out var returned) || returned != id ||
+            enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || Text(user, "userType") is not { } userType)
+            throw new ToolException("Graph did not return verifiable identity, account status and user type for the mapped target user.");
+        if (!enabled.GetBoolean())
+            return TargetUserState.Disabled;
+        return userType switch
+        {
+            "Member" => TargetUserState.ActiveMember,
+            "Guest" => TargetUserState.Guest,
+            _ => TargetUserState.UnsupportedUserType
+        };
+    }
+
     private async Task<IReadOnlyList<JsonElement>> ReadCollectionAsync(string path, string operation, CancellationToken ct)
     {
         var url = Endpoint(path);

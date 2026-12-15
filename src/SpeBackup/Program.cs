@@ -13,7 +13,7 @@ const string usage = """
     list    --container ID
     verify  --container ID POINT
     inspect-container-access --container ID POINT
-    compare-container-access --container ID POINT --target-container ID --identity-map FILE
+    compare-container-access --container ID POINT --target-container ID --identity-map FILE [--verify-target-identities]
     list-file-versions --container ID POINT --path PATH
     seal    --container ID (--checkpoint ID|latest | --at UTC)
     create-target --name NAME --container-type-id GUID [--apply]
@@ -112,7 +112,8 @@ try
             var identityMap = await ContainerIdentityMap.ReadAsync(mapPath, ct);
             var archivedAccess = await archive.ReadContainerAccessAsync(command.Point, ct);
             var accessTarget = await services.DriveAsync(http, accessTargetId, "RESTORE", ct);
-            result = await ContainerAccessComparison.CompareAsync(archivedAccess, accessTarget, identityMap, ct);
+            var operatorDirectory = command.VerifyTargetIdentities ? services.OperatorDirectory(http) : null;
+            result = await ContainerAccessComparison.CompareAsync(archivedAccess, accessTarget, identityMap, ct, operatorDirectory);
             break;
         case "list-file-versions":
             var historyPath = command.Path ?? throw new ToolException("Listing file versions requires --path.");
@@ -241,7 +242,8 @@ internal sealed record Command(
     string Name, string Container, string? Target, Selection Point, bool Full, bool Daily,
     bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId,
     TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false, bool CaptureFileMetadata = false,
-    string? RestoreRunId = null, bool CaptureFileVersions = false, string? VersionId = null, string? IdentityMapPath = null)
+    string? RestoreRunId = null, bool CaptureFileVersions = false, string? VersionId = null, string? IdentityMapPath = null,
+    bool VerifyTargetIdentities = false)
 {
     public static Command Parse(string[] args)
     {
@@ -252,7 +254,7 @@ internal sealed record Command(
             "list" => (new[] { "--container" }, Array.Empty<string>()),
             "verify" or "inspect-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
             "compare-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--identity-map" },
-                Array.Empty<string>()),
+                new[] { "--verify-target-identities" }),
             "list-file-versions" => (new[] { "--container", "--checkpoint", "--month", "--at", "--path" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
             "create-target" => (new[] { "--name", "--container-type-id" }, new[] { "--apply" }),
@@ -347,6 +349,7 @@ internal sealed record Command(
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
             path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"),
             CaptureFileMetadata: options.ContainsKey("--capture-file-metadata"), RestoreRunId: restoreRun,
-            CaptureFileVersions: options.ContainsKey("--capture-file-versions"), VersionId: versionId, IdentityMapPath: identityMapPath);
+            CaptureFileVersions: options.ContainsKey("--capture-file-versions"), VersionId: versionId, IdentityMapPath: identityMapPath,
+            VerifyTargetIdentities: options.ContainsKey("--verify-target-identities"));
     }
 }

@@ -61,6 +61,9 @@ internal sealed class AzureServices(Cloud cloud)
     public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct) =>
         new(http, cloud, await GraphCredentialAsync(role, ct), container);
 
+    public GraphDrive OperatorDirectory(HttpClient http) =>
+        new(http, cloud, new AzureCliCredential(new AzureCliCredentialOptions { TenantId = GuidValue("SPE_TENANT_ID") }), container: null);
+
     public async Task<GraphDrive> ProvisioningClientAsync(HttpClient http, CancellationToken ct) =>
         new(http, cloud, await GraphCredentialAsync("PROVISION", ct), container: null);
 

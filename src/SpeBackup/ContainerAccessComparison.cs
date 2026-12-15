@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Azure.Identity;
 
 namespace SpeBackup;
 
@@ -53,21 +54,40 @@ internal enum ContainerAccessMatchStatus
     SourceNotListed, UnsupportedSource, AlreadyMatches, NotListedInTarget, TargetRoleConflict
 }
 
-internal sealed record ContainerAccessMatch(int Row, ContainerRole? SourceRole, ContainerRole? TargetRole, ContainerAccessMatchStatus Status);
+internal enum TargetUserState { ActiveMember, Disabled, Guest, NotFound, UnsupportedUserType }
+
+internal sealed record ContainerAccessMatch(int Row, ContainerRole? SourceRole, ContainerRole? TargetRole, ContainerAccessMatchStatus Status,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] TargetUserState? TargetIdentity = null);
 
 internal sealed record ContainerAccessComparison(
     string Checkpoint, int SourcePermissionRecords, int TargetPermissionRecords, int UnmappedSourceRecords,
     ContainerAccessMatch[] Users)
 {
     public static async Task<ContainerAccessComparison> CompareAsync(ArchivedContainerAccess access, GraphDrive target,
-        ContainerIdentityMap map, CancellationToken ct)
+        ContainerIdentityMap map, CancellationToken ct, GraphDrive? operatorDirectory = null)
     {
         map.Validate(access, target.ContainerId);
         var permissions = await target.ReadContainerPermissionsAsync(ct);
         var sourceUsers = access.Permissions.ToLookup(permission => permission.UserId);
         var targetUsers = permissions.Select(ContainerPermission.Read).ToLookup(permission => permission.UserId);
-        var matches = map.Users.Select((pair, index) =>
-            Compare(index + 1, sourceUsers[pair.SourceObjectId].ToArray(), targetUsers[pair.TargetObjectId].ToArray())).ToArray();
+        var matches = new ContainerAccessMatch[map.Users.Length];
+        for (var index = 0; index < map.Users.Length; index++)
+        {
+            var pair = map.Users[index];
+            var match = Compare(index + 1, sourceUsers[pair.SourceObjectId].ToArray(), targetUsers[pair.TargetObjectId].ToArray());
+            if (operatorDirectory is not null && match.Status == ContainerAccessMatchStatus.NotListedInTarget)
+            {
+                try
+                {
+                    match = match with { TargetIdentity = await operatorDirectory.ReadTargetUserStateAsync(pair.TargetObjectId, ct) };
+                }
+                catch (AuthenticationFailedException)
+                {
+                    throw new ToolException("Operator directory authentication failed. Check the Azure CLI sign-in for the selected cloud and target tenant.");
+                }
+            }
+            matches[index] = match;
+        }
         var mapped = map.Users.Select(pair => pair.SourceObjectId).ToHashSet();
         var unmapped = access.Permissions.Count(permission => permission.UserId is not { } id || !mapped.Contains(id));
         return new ContainerAccessComparison(access.Checkpoint, access.Permissions.Length, permissions.Count, unmapped, matches);

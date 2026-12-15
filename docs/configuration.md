@@ -421,6 +421,22 @@ user exists in the destination directory or has no effective access. Review
 unmapped, unsupported, or conflicting entries separately. There is no
 `--apply` mode.
 
+For rows missing a direct target grant, optionally check the mapped object
+IDs against the consuming Entra directory:
+
+```powershell
+& $app compare-container-access --container $source --checkpoint $checkpoint --target-container $target `
+    --identity-map $mapFile --verify-target-identities
+```
+
+Sign in to Azure CLI as an operator allowed to read users' account status and
+type in the selected cloud and `SPE_TENANT_ID`. This check uses the operator
+login, not the backup or restore application credential; do not grant those
+apps directory-wide access. Each checked row gets a `targetIdentity` state
+such as `ActiveMember`, `Disabled`, `Guest` or `NotFound`. A missing match or
+failed lookup does not become an approved grant. The tool does not print
+object IDs or UPNs, invite users, or modify memberships.
+
 ## Back up and restore file metadata
 
 Set `--capture-file-metadata` for manual backups or

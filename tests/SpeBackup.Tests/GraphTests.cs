@@ -869,8 +869,79 @@ public sealed class GraphTests
         Assert.Throws<ToolException>(() => Command.Parse([..command, "--identity-map", "access.local.json"]));
         var path = Path.GetFullPath("access.local.json");
         string[] withMap = [..command, "--identity-map", path];
-        Assert.Equal(path, Command.Parse(withMap).IdentityMapPath);
+        var comparison = Command.Parse(withMap);
+        Assert.Equal(path, comparison.IdentityMapPath);
+        Assert.False(comparison.VerifyTargetIdentities);
+        Assert.True(Command.Parse([..withMap, "--verify-target-identities"]).VerifyTargetIdentities);
         Assert.Throws<ToolException>(() => Command.Parse([..withMap, "--apply"]));
+    }
+
+    [Fact]
+    public async Task Directory_verification_checks_only_missing_target_grants_and_reports_user_state_without_ids()
+    {
+        var source = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToArray();
+        var target = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToArray();
+        var point = Format.NewId();
+        var access = new ArchivedContainerAccess(point, "b!source",
+            source.Select(id => new ContainerPermission(ContainerRole.Reader, id, true)).ToArray());
+        var map = new ContainerIdentityMap(point, "b!source", "b!fixture",
+            target.Select((id, i) => new ContainerUserMap(source[i], id)).ToArray());
+        using var targetHttp = Client(request =>
+        {
+            AssertGraph(request, "/v1.0/storage/fileStorage/containers/b%21fixture/permissions");
+            return Json(JsonSerializer.Serialize(new { value = new[] { UserGrant(target[4], "reader") } }));
+        });
+        var checkedUsers = 0;
+        using var directoryHttp = Client(
+            request => UserState(request, target[0], true, "Member"),
+            request => UserState(request, target[1], false, "Member"),
+            request => UserState(request, target[2], true, "Guest"),
+            request =>
+            {
+                AssertGraph(request, $"/v1.0/users/{target[3]:D}");
+                checkedUsers++;
+                return Json("{}", HttpStatusCode.NotFound);
+            });
+        var comparison = await ContainerAccessComparison.CompareAsync(access, Drive(targetHttp), map, default,
+            new GraphDrive(directoryHttp, Cloud.China, new FakeToken(), container: null));
+
+        Assert.Equal(4, checkedUsers);
+        Assert.Equal(new TargetUserState?[]
+        {
+            TargetUserState.ActiveMember, TargetUserState.Disabled, TargetUserState.Guest, TargetUserState.NotFound, null
+        }, comparison.Users.Select(user => user.TargetIdentity));
+        Assert.All(comparison.Users[..4], row => Assert.Equal(ContainerAccessMatchStatus.NotListedInTarget, row.Status));
+        Assert.Equal(ContainerAccessMatchStatus.AlreadyMatches, comparison.Users[4].Status);
+        var json = JsonSerializer.Serialize(comparison, Format.Json);
+        Assert.DoesNotContain("person@example.invalid", json);
+        Assert.DoesNotContain(target[0].ToString(), json);
+
+        HttpResponseMessage UserState(HttpRequestMessage request, Guid id, bool enabled, string kind)
+        {
+            AssertGraph(request, $"/v1.0/users/{id:D}");
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("?$select=id,accountEnabled,userType", request.RequestUri?.Query);
+            checkedUsers++;
+            return Json(JsonSerializer.Serialize(new { id, accountEnabled = enabled, userType = kind, userPrincipalName = "person@example.invalid" }));
+        }
+    }
+
+    [Theory]
+    [InlineData(true, "verifiable identity")]
+    [InlineData(false, "HTTP 403")]
+    public async Task Directory_verification_refuses_mismatched_results_and_does_not_hide_access_denial(bool mismatched, string reason)
+    {
+        var expected = Guid.NewGuid();
+        using var client = Client(request =>
+        {
+            AssertGraph(request, $"/v1.0/users/{expected:D}");
+            return mismatched ? Json(JsonSerializer.Serialize(new { id = Guid.NewGuid(), accountEnabled = true, userType = "Member" })) :
+                Json("{}", HttpStatusCode.Forbidden);
+        });
+        var directory = new GraphDrive(client, Cloud.China, new FakeToken(), container: null);
+        var error = await Assert.ThrowsAsync<ToolException>(() => directory.ReadTargetUserStateAsync(expected, default));
+        Assert.Contains(reason, error.Message);
+        Assert.DoesNotContain(expected.ToString(), error.Message);
     }
 
     private static JsonElement UserGrant(Guid id, string role) =>

@@ -179,9 +179,10 @@ completion records are not accepted by current-file metadata restore.
   against the approved target Entra object ID before adding a missing grant.
   Do not replace existing roles or expand group membership during recovery.
   [Read-only comparison](./configuration.md#compare-mapped-users-with-target-container-access)
-  can compare backed-up roles to the target using explicit Entra user
-  mappings. It does not validate target identities in the directory or
-  authorize any planned write.
+  compares backed-up roles to the target using explicit Entra user mappings.
+  An opt-in check uses the operator's Azure CLI login to verify mapped target
+  users' directory status without adding directory scopes to the SPE worker
+  apps. It does not authorize or perform any planned write.
   `principalOwner` is a separate lifecycle role, not an ordinary `owner`
   assignment. Its [transfer API](https://learn.microsoft.com/en-us/graph/api/filestoragecontainer-transferprincipalownership?view=graph-rest-beta)
   is beta, delegated-only, and not documented for China; do not replay it.
