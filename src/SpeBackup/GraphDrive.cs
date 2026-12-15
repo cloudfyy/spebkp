@@ -385,7 +385,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return properties;
     }
 
-    private Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct) =>
+    public Task<IReadOnlyList<JsonElement>> ReadContainerPermissionsAsync(CancellationToken ct) =>
         ReadCollectionAsync($"{storage}/permissions", "read container-scoped permissions", ct);
 
     private async Task<IReadOnlyList<JsonElement>> ReadCollectionAsync(string path, string operation, CancellationToken ct)

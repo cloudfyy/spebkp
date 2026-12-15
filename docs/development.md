@@ -177,6 +177,10 @@ completion records are not accepted by current-file metadata restore.
   documented add example uses the destination user's current UPN; check it
   against the approved target Entra object ID before adding a missing grant.
   Do not replace existing roles or expand group membership during recovery.
+  [Read-only comparison](./configuration.md#compare-mapped-users-with-target-container-access)
+  can compare backed-up roles to the target using explicit Entra user
+  mappings. It does not validate target identities in the directory or
+  authorize any planned write.
   `principalOwner` is a separate lifecycle role, not an ordinary `owner`
   assignment. Its [transfer API](https://learn.microsoft.com/en-us/graph/api/filestoragecontainer-transferprincipalownership?view=graph-rest-beta)
   is beta, delegated-only, and not documented for China; do not replay it.
@@ -193,6 +197,22 @@ completion records are not accepted by current-file metadata restore.
 These are public API contracts, not live tenant results. Before enabling
 writes, confirm the target identities, conflict behavior and SPE sharing
 policy in a test container for the selected cloud.
+
+### Purview file label limits
+
+Graph v1.0 [extractSensitivityLabels](https://learn.microsoft.com/en-us/graph/api/driveitem-extractsensitivitylabels?view=graph-rest-1.0)
+explicitly excludes SharePoint Embedded containers, even though its general
+cloud availability table includes China. The CLI does not use it to capture
+SPE file labels or infer a label from custom columns.
+[assignSensitivityLabel](https://learn.microsoft.com/en-us/graph/api/driveitem-assignsensitivitylabel?view=graph-rest-1.0)
+is not available in China. In Global it is protected and metered, requires
+`appliedByUser` for app-only SPE requests, and has restrictions for some
+encrypted files. The CLI does not call it or report labels as restored.
+
+File verification establishes byte identity, not effective sensitivity
+labeling or policy in the recovery container. An administrator can manage
+[SPE container-level labels](https://learn.microsoft.com/en-us/sharepoint/dev/embedded/plan/security-compliance-governance#sensitivity-labels)
+separately; they do not relabel existing files.
 
 ## Backup download TODOs
 
@@ -228,6 +248,8 @@ policy in a test container for the selected cloud.
 - [ ] Capture the required container-level owner, manager, writer, and reader
       assignments. Restore grants only after validating identity mappings and
       receiving explicit approval.
+- [x] Compare archived container roles against target grants for explicitly
+      mapped users, without writing or inferring effective access.
 - [x] Back up the retained file versions exposed by Graph, including their
       bytes and available metadata.
 - [x] Recover a selected archived version as a new verified file without
@@ -240,8 +262,9 @@ policy in a test container for the selected cloud.
 - [ ] Capture only unique, non-inherited item permissions and sharing settings.
       Restore approved grants and recreate supported sharing links without
       broadening access or reusing the original link credentials.
-- [ ] Capture and reapply Purview sensitivity labels where supported. Verify
-      endpoint availability in Azure China and report unsupported operations.
+- [ ] Capture and reapply per-file Purview sensitivity labels when a
+      supported SPE workflow is available. See the
+      [current Graph limits](#purview-file-label-limits).
 
 Validate Graph v1.0 capabilities and permissions for each cloud before
 implementing these tasks. Keep existing folder and current-file restore

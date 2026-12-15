@@ -117,6 +117,27 @@ public sealed class WorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task Container_identity_map_is_strict_json_and_must_be_outside_git()
+    {
+        var map = new ContainerIdentityMap(Format.NewId(), "b!source", "b!target",
+            [new ContainerUserMap(Guid.NewGuid(), Guid.NewGuid())]);
+        var path = Path.Combine(scratchDirectory.FullName, "access.local.json");
+        await System.IO.File.WriteAllTextAsync(path, JsonSerializer.Serialize(map, Format.Json));
+        var loaded = await ContainerIdentityMap.ReadAsync(path, default);
+        Assert.Equal(map.Checkpoint, loaded.Checkpoint);
+        Assert.Equal(Assert.Single(map.Users), Assert.Single(loaded.Users));
+
+        await System.IO.File.WriteAllTextAsync(path, """{"checkpoint":"first","checkpoint":"not-disclosed"}""");
+        var invalid = await Assert.ThrowsAsync<ToolException>(() => ContainerIdentityMap.ReadAsync(path, default));
+        Assert.Contains("required JSON format", invalid.Message);
+        Assert.DoesNotContain("not-disclosed", invalid.Message);
+
+        scratchDirectory.CreateSubdirectory(".git");
+        var protectedPath = await Assert.ThrowsAsync<ToolException>(() => ContainerIdentityMap.ReadAsync(path, default));
+        Assert.Contains("outside Git worktrees", protectedPath.Message);
+    }
+
+    [Fact]
     public async Task Opt_in_container_properties_remain_verified_and_available_after_monthly_sealing()
     {
         const string container = "b!source";

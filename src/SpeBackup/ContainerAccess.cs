@@ -2,11 +2,47 @@ using System.Text.Json;
 
 namespace SpeBackup;
 
-internal sealed record ContainerAccessSummary(
-    string Checkpoint, int PermissionRecords, int Owners, int Managers, int Writers, int Readers,
-    int PrincipalOwners, int UnclassifiedRoleRecords, int EntraUserIdRecords)
+internal enum ContainerRole { Owner, Manager, Writer, Reader, PrincipalOwner }
+
+internal sealed record ContainerPermission(ContainerRole? Role, Guid? UserId, bool DirectUser)
 {
-    public static ContainerAccessSummary FromAudit(string checkpoint, string scope, AccessAudit audit)
+    public static ContainerPermission Read(JsonElement permission)
+    {
+        if (permission.ValueKind != JsonValueKind.Object)
+            throw new ToolException("A container permission record is invalid.");
+
+        ContainerRole? role = null;
+        if (permission.TryGetProperty("roles", out var roles) && roles.ValueKind == JsonValueKind.Array &&
+            roles.GetArrayLength() == 1 && roles[0].ValueKind == JsonValueKind.String)
+            role = roles[0].GetString() switch
+            {
+                "owner" => ContainerRole.Owner,
+                "manager" => ContainerRole.Manager,
+                "writer" => ContainerRole.Writer,
+                "reader" => ContainerRole.Reader,
+                "principalOwner" => ContainerRole.PrincipalOwner,
+                _ => null
+            };
+
+        if (!permission.TryGetProperty("grantedToV2", out var principal) || principal.ValueKind != JsonValueKind.Object ||
+            !principal.TryGetProperty("user", out var user) || user.ValueKind != JsonValueKind.Object ||
+            !user.TryGetProperty("id", out var userId) || userId.ValueKind != JsonValueKind.String ||
+            !userId.TryGetGuid(out var objectId) || objectId == Guid.Empty)
+            return new ContainerPermission(role, null, false);
+
+        var directUser = !HasValue(permission, "link") && !HasValue(permission, "inheritedFrom") &&
+            !HasValue(principal, "group") && !HasValue(principal, "application") &&
+            !HasValue(principal, "siteGroup") && !HasValue(principal, "sharePointGroup");
+        return new ContainerPermission(role, objectId, directUser);
+    }
+
+    private static bool HasValue(JsonElement parent, string name) =>
+        parent.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;
+}
+
+internal sealed record ArchivedContainerAccess(string Checkpoint, string SourceContainer, ContainerPermission[] Permissions)
+{
+    public static ArchivedContainerAccess FromAudit(string checkpoint, string scope, AccessAudit audit)
     {
         if (audit.Container.ValueKind != JsonValueKind.Object ||
             !audit.Container.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
@@ -14,31 +50,19 @@ internal sealed record ContainerAccessSummary(
             audit.Permissions is null)
             throw new ToolException("The container access report is invalid or does not match the backup source.");
 
-        var counts = new Dictionary<string, int>(StringComparer.Ordinal)
-        {
-            ["owner"] = 0, ["manager"] = 0, ["writer"] = 0, ["reader"] = 0, ["principalOwner"] = 0
-        };
-        var unclassified = 0;
-        var userIds = 0;
-        foreach (var permission in audit.Permissions)
-        {
-            if (permission.ValueKind != JsonValueKind.Object)
-                throw new ToolException("The container access report contains an invalid permission record.");
-            if (permission.TryGetProperty("roles", out var roles) && roles.ValueKind == JsonValueKind.Array &&
-                roles.GetArrayLength() == 1 && roles[0].ValueKind == JsonValueKind.String &&
-                roles[0].GetString() is { } role && counts.TryGetValue(role, out var count))
-                counts[role] = count + 1;
-            else
-                unclassified++;
+        return new ArchivedContainerAccess(checkpoint, container, audit.Permissions.Select(ContainerPermission.Read).ToArray());
+    }
+}
 
-            if (permission.TryGetProperty("grantedToV2", out var principal) && principal.ValueKind == JsonValueKind.Object &&
-                principal.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object &&
-                user.TryGetProperty("id", out var userId) && userId.ValueKind == JsonValueKind.String &&
-                userId.TryGetGuid(out var objectId) && objectId != Guid.Empty)
-                userIds++;
-        }
-
-        return new ContainerAccessSummary(checkpoint, audit.Permissions.Count, counts["owner"], counts["manager"],
-            counts["writer"], counts["reader"], counts["principalOwner"], unclassified, userIds);
+internal sealed record ContainerAccessSummary(
+    string Checkpoint, int PermissionRecords, int Owners, int Managers, int Writers, int Readers,
+    int PrincipalOwners, int UnclassifiedRoleRecords, int EntraUserIdRecords)
+{
+    public static ContainerAccessSummary FromAccess(ArchivedContainerAccess access)
+    {
+        var roles = access.Permissions.ToLookup(permission => permission.Role);
+        return new ContainerAccessSummary(access.Checkpoint, access.Permissions.Length, roles[ContainerRole.Owner].Count(),
+            roles[ContainerRole.Manager].Count(), roles[ContainerRole.Writer].Count(), roles[ContainerRole.Reader].Count(),
+            roles[ContainerRole.PrincipalOwner].Count(), roles[null].Count(), access.Permissions.Count(permission => permission.UserId is not null));
     }
 }

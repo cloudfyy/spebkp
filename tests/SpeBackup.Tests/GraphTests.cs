@@ -790,6 +790,95 @@ public sealed class GraphTests
     [Theory]
     [InlineData(null, Graph)]
     [InlineData("global", "https://graph.microsoft.com")]
+    public async Task Container_access_comparison_only_reads_target_grants_and_reports_mapped_rows(string? setting, string graph)
+    {
+        var source = Enumerable.Range(0, 7).Select(_ => Guid.NewGuid()).ToArray();
+        var target = Enumerable.Range(0, 6).Select(_ => Guid.NewGuid()).ToArray();
+        var point = Format.NewId();
+        var access = ArchivedContainerAccess.FromAudit(point, Format.ScopeKey("b!source"),
+            new AccessAudit(JsonSerializer.SerializeToElement(new { id = "b!source" }),
+            [
+                UserGrant(source[0], "reader"), UserGrant(source[1], "manager"), UserGrant(source[2], "writer"),
+                UserGrant(source[3], "principalOwner"), UserGrant(source[4], "writer"),
+                UserGrant(source[4], "reader"), UserGrant(source[6], "owner"),
+                JsonSerializer.SerializeToElement(new { roles = new[] { "reader" }, grantedToV2 = new { group = new { id = Guid.NewGuid() } } })
+            ]));
+        var identityMap = new ContainerIdentityMap(point, "b!source", "b!fixture",
+            target.Select((id, i) => new ContainerUserMap(source[i], id)).ToArray());
+        using var client = Client(request =>
+        {
+            AssertGraph(request, "/v1.0/storage/fileStorage/containers/b%21fixture/permissions");
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("", request.RequestUri?.Query);
+            return Json(JsonSerializer.Serialize(new { value = new[] { UserGrant(target[0], "reader"), UserGrant(target[1], "writer") } }));
+        });
+
+        var summary = await ContainerAccessComparison.CompareAsync(access,
+            new GraphDrive(client, Cloud.ForSetting(setting), new FakeToken(graph), "b!fixture"), identityMap, default);
+        Assert.Equal(point, summary.Checkpoint);
+        Assert.Equal(8, summary.SourcePermissionRecords);
+        Assert.Equal(2, summary.TargetPermissionRecords);
+        Assert.Equal(2, summary.UnmappedSourceRecords);
+        Assert.Equal(new[]
+        {
+            new ContainerAccessMatch(1, ContainerRole.Reader, ContainerRole.Reader, ContainerAccessMatchStatus.AlreadyMatches),
+            new ContainerAccessMatch(2, ContainerRole.Manager, ContainerRole.Writer, ContainerAccessMatchStatus.TargetRoleConflict),
+            new ContainerAccessMatch(3, ContainerRole.Writer, null, ContainerAccessMatchStatus.NotListedInTarget),
+            new ContainerAccessMatch(4, ContainerRole.PrincipalOwner, null, ContainerAccessMatchStatus.UnsupportedSource),
+            new ContainerAccessMatch(5, null, null, ContainerAccessMatchStatus.UnsupportedSource),
+            new ContainerAccessMatch(6, null, null, ContainerAccessMatchStatus.SourceNotListed)
+        }, summary.Users);
+        var result = JsonSerializer.Serialize(summary, Format.Json);
+        foreach (var id in source.Concat(target))
+            Assert.DoesNotContain(id.ToString(), result);
+    }
+
+    [Theory]
+    [InlineData("checkpoint")]
+    [InlineData("source")]
+    [InlineData("target")]
+    [InlineData("duplicate-source")]
+    [InlineData("duplicate-target")]
+    public async Task Container_access_comparison_refuses_unbound_or_ambiguous_mappings_before_graph_reads(string mismatch)
+    {
+        var point = Format.NewId();
+        var access = new ArchivedContainerAccess(point, "b!source", []);
+        var pair = new ContainerUserMap(Guid.NewGuid(), Guid.NewGuid());
+        var map = new ContainerIdentityMap(point, "b!source", "b!fixture", [pair]);
+        map = mismatch switch
+        {
+            "checkpoint" => map with { Checkpoint = Format.NewId() },
+            "source" => map with { SourceContainer = "b!other" },
+            "target" => map with { TargetContainer = "b!other" },
+            "duplicate-source" => map with { Users = [pair, pair with { TargetObjectId = Guid.NewGuid() }] },
+            "duplicate-target" => map with { Users = [pair, pair with { SourceObjectId = Guid.NewGuid() }] },
+            _ => throw new InvalidOperationException()
+        };
+        using var client = Client();
+        var error = await Assert.ThrowsAsync<ToolException>(() => ContainerAccessComparison.CompareAsync(access, Drive(client), map, default));
+        Assert.Contains(mismatch.StartsWith("duplicate", StringComparison.Ordinal) ? "unique" : "does not match", error.Message);
+        Assert.DoesNotContain(pair.TargetObjectId.ToString(), error.Message);
+    }
+
+    [Fact]
+    public void Container_access_comparison_requires_an_explicit_absolute_map_and_has_no_apply_mode()
+    {
+        string[] command = ["compare-container-access", "--container", "b!source", "--checkpoint", "latest",
+            "--target-container", "b!fixture"];
+        Assert.Throws<ToolException>(() => Command.Parse(command));
+        Assert.Throws<ToolException>(() => Command.Parse([..command, "--identity-map", "access.local.json"]));
+        var path = Path.GetFullPath("access.local.json");
+        string[] withMap = [..command, "--identity-map", path];
+        Assert.Equal(path, Command.Parse(withMap).IdentityMapPath);
+        Assert.Throws<ToolException>(() => Command.Parse([..withMap, "--apply"]));
+    }
+
+    private static JsonElement UserGrant(Guid id, string role) =>
+        JsonSerializer.SerializeToElement(new { roles = new[] { role }, grantedToV2 = new { user = new { id } } });
+
+    [Theory]
+    [InlineData(null, Graph)]
+    [InlineData("global", "https://graph.microsoft.com")]
     public async Task File_versions_follow_global_or_china_pages_and_download_only_pinned_versions(string? setting, string graph)
     {
         var cloud = Cloud.ForSetting(setting);

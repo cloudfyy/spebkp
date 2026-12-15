@@ -13,6 +13,7 @@ const string usage = """
     list    --container ID
     verify  --container ID POINT
     inspect-container-access --container ID POINT
+    compare-container-access --container ID POINT --target-container ID --identity-map FILE
     list-file-versions --container ID POINT --path PATH
     seal    --container ID (--checkpoint ID|latest | --at UTC)
     create-target --name NAME --container-type-id GUID [--apply]
@@ -104,6 +105,14 @@ try
             break;
         case "inspect-container-access":
             result = await archive.InspectContainerAccessAsync(command.Point, ct);
+            break;
+        case "compare-container-access":
+            var mapPath = command.IdentityMapPath ?? throw new ToolException("Container access comparison requires --identity-map.");
+            var accessTargetId = command.Target ?? throw new ToolException("Container access comparison requires --target-container.");
+            var identityMap = await ContainerIdentityMap.ReadAsync(mapPath, ct);
+            var archivedAccess = await archive.ReadContainerAccessAsync(command.Point, ct);
+            var accessTarget = await services.DriveAsync(http, accessTargetId, "RESTORE", ct);
+            result = await ContainerAccessComparison.CompareAsync(archivedAccess, accessTarget, identityMap, ct);
             break;
         case "list-file-versions":
             var historyPath = command.Path ?? throw new ToolException("Listing file versions requires --path.");
@@ -232,7 +241,7 @@ internal sealed record Command(
     string Name, string Container, string? Target, Selection Point, bool Full, bool Daily,
     bool CaptureAccess, string? Path, string? Into, ConflictMode Conflict, bool Apply, string? ResumeId,
     TargetProvisioning? Provisioning = null, bool CaptureContainerProperties = false, bool CaptureFileMetadata = false,
-    string? RestoreRunId = null, bool CaptureFileVersions = false, string? VersionId = null)
+    string? RestoreRunId = null, bool CaptureFileVersions = false, string? VersionId = null, string? IdentityMapPath = null)
 {
     public static Command Parse(string[] args)
     {
@@ -242,6 +251,8 @@ internal sealed record Command(
                 new[] { "--full", "--daily", "--capture-access", "--capture-container-properties", "--capture-file-metadata", "--capture-file-versions" }),
             "list" => (new[] { "--container" }, Array.Empty<string>()),
             "verify" or "inspect-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at" }, Array.Empty<string>()),
+            "compare-container-access" => (new[] { "--container", "--checkpoint", "--month", "--at", "--target-container", "--identity-map" },
+                Array.Empty<string>()),
             "list-file-versions" => (new[] { "--container", "--checkpoint", "--month", "--at", "--path" }, Array.Empty<string>()),
             "seal" => (new[] { "--container", "--checkpoint", "--at" }, Array.Empty<string>()),
             "create-target" => (new[] { "--name", "--container-type-id" }, new[] { "--apply" }),
@@ -281,13 +292,14 @@ internal sealed record Command(
         if (container is null || !Format.IsContainer(container))
             throw new ToolException("--container requires a SharePoint Embedded container ID beginning with b!.");
         var target = options.GetValueOrDefault("--target-container");
-        if (args[0] is "restore" or "restore-container-properties" or "restore-file-metadata" or "restore-file-version" && !Format.IsContainer(target))
+        if (args[0] is "restore" or "restore-container-properties" or "restore-file-metadata" or "restore-file-version" or "compare-container-access" &&
+            !Format.IsContainer(target))
             throw new ToolException("--target-container requires an existing SPE container ID beginning with b!.");
 
         var checkpoint = options.GetValueOrDefault("--checkpoint");
         var month = options.GetValueOrDefault("--month");
         var at = options.GetValueOrDefault("--at");
-        if (args[0] is "verify" or "inspect-container-access" or "list-file-versions" or "seal" or "restore" or
+        if (args[0] is "verify" or "inspect-container-access" or "compare-container-access" or "list-file-versions" or "seal" or "restore" or
             "restore-container-properties" or "restore-file-metadata" or "restore-file-version" &&
             new[] { checkpoint, month, at }.Count(s => s is not null) != 1)
             throw new ToolException("Choose exactly one supported point selector: --checkpoint, --month, or --at.");
@@ -328,10 +340,13 @@ internal sealed record Command(
         var restoreRun = options.GetValueOrDefault("--restore-run");
         if (args[0] == "restore-file-metadata" && !Format.IsCheckpoint(restoreRun))
             throw new ToolException("--restore-run requires the run ID of a completed file restore.");
+        var identityMapPath = options.GetValueOrDefault("--identity-map");
+        if (args[0] == "compare-container-access" && (identityMapPath is null || !System.IO.Path.IsPathFullyQualified(identityMapPath)))
+            throw new ToolException("--identity-map must be an absolute path on protected storage.");
         return new Command(args[0], container, target, new Selection(checkpoint, month, instant),
             options.ContainsKey("--full"), options.ContainsKey("--daily"), options.ContainsKey("--capture-access"),
             path, into, mode, apply, resume, CaptureContainerProperties: options.ContainsKey("--capture-container-properties"),
             CaptureFileMetadata: options.ContainsKey("--capture-file-metadata"), RestoreRunId: restoreRun,
-            CaptureFileVersions: options.ContainsKey("--capture-file-versions"), VersionId: versionId);
+            CaptureFileVersions: options.ContainsKey("--capture-file-versions"), VersionId: versionId, IdentityMapPath: identityMapPath);
     }
 }

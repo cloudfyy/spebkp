@@ -99,14 +99,17 @@ internal sealed class Archive(IObjectStore blobs, string scope)
         return await ReplayAsync(points, index, ct);
     }
 
-    public async Task<ContainerAccessSummary> InspectContainerAccessAsync(Selection selection, CancellationToken ct)
+    public async Task<ContainerAccessSummary> InspectContainerAccessAsync(Selection selection, CancellationToken ct) =>
+        ContainerAccessSummary.FromAccess(await ReadContainerAccessAsync(selection, ct));
+
+    public async Task<ArchivedContainerAccess> ReadContainerAccessAsync(Selection selection, CancellationToken ct)
     {
         var (points, index) = await ResolveCheckpointAsync(selection, ct);
         var point = points[index];
         if (point.AccessId is not { } id || point.AccessHash is not { } hash)
             throw new ToolException("The selected checkpoint has no container access report. Back up with --capture-access.");
         var audit = await ReadVerifiedReportAsync<AccessAudit>(AccessKey(id), hash, "container access report", ct);
-        return ContainerAccessSummary.FromAudit(point.Id, scope, audit);
+        return ArchivedContainerAccess.FromAudit(point.Id, scope, audit);
     }
 
     public async Task<(Checkpoint Point, ContainerProperties Properties)> ReadContainerPropertiesAsync(Selection selection, CancellationToken ct)

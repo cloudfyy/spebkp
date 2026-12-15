@@ -292,6 +292,39 @@ with a validly formatted `grantedToV2.user.id`, not identities verified in
 the target tenant. No principal details are printed. This is not a forecast
 of effective access or a grant restore.
 
+### Compare mapped users with target container access
+
+An authorized operator can compare a checkpoint's container-scoped grants
+with the current grants on an existing target. Create a private JSON file
+outside Git using the resolved `checkpoint` from inspection and explicit
+source and target Entra user object IDs:
+
+```json
+{
+  "checkpoint": "<resolved-checkpoint-id>",
+  "sourceContainer": "<source-container-id>",
+  "targetContainer": "<target-container-id>",
+  "users": [
+    { "sourceObjectId": "<source-user-object-id>", "targetObjectId": "<target-user-object-id>" }
+  ]
+}
+```
+
+Set `$mapFile` to its absolute path on protected storage. The restore app
+needs the SPE `EnumeratePermissions` container-type permission on the target.
+
+```powershell
+& $app compare-container-access --container $source --checkpoint $checkpoint --target-container $target --identity-map $mapFile
+```
+
+The command is read-only and reports role comparisons by one-based map row,
+not by principal ID. It does not infer a mapping, compare group membership,
+or treat `principalOwner` as `owner`. `NotListedInTarget` means no direct
+target record for that mapped ID was returned; it does not prove that the
+user exists in the destination directory or has no effective access. Review
+unmapped, unsupported, or conflicting entries separately. There is no
+`--apply` mode.
+
 ## Back up and restore file metadata
 
 Set `--capture-file-metadata` for manual backups or
