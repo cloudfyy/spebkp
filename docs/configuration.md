@@ -7,15 +7,22 @@ Microsoft Entra app registrations, Graph permissions, or secrets.
 ## Azure parameters
 
 [main.bicep](../infra/main.bicep) deploys to an existing resource group. The
-deployer needs permission to create resources, custom role definitions and
-role assignments. Verify regional availability and estimate charges for the
-VM, managed disks, Azure Bastion Standard and Azure Firewall Standard.
+deployer needs permission to create resources and perform
+`Microsoft.Authorization/roleDefinitions/write` on the target resource group
+and `Microsoft.Authorization/roleAssignments/write` for Blob and Key Vault.
+`Contributor` alone cannot perform either operation;
+`Role Based Access Control Administrator` alone cannot create custom roles.
+Use an approved deployment identity with both actions at the required
+scope, for example a resource-group Owner. These are Azure RBAC permissions
+for the deployer, not Graph permissions for the Worker apps. Verify regional
+availability and estimate charges for the VM, managed disks, Azure Bastion
+Standard and Azure Firewall Standard.
 
 Copy [main.example.bicepparam](../infra/main.example.bicepparam) to
 `infra/main.local.bicepparam`, which is ignored by Git. Set `cloud` to `china`
 for `AzureChinaCloud` or `global` for `AzureCloud`. The CLI context, target
-subscription, and SPE tenant must match. Set `SPE_WORKER_SSH_PUBLIC_KEY` to a
-**public** SSH key in the deployment shell; RSA is supported in both clouds.
+subscription, and SPE tenant must match. [Prepare the Worker SSH public key](#generate-the-worker-ssh-public-key)
+in the deployment shell before running `what-if`.
 Review `what-if` and apply incrementally. Do not use complete mode or update
 unrelated existing resources with the same deterministic names.
 
@@ -44,6 +51,62 @@ not change the OS disk. Azure cannot shrink an existing disk in place.
 Pause jobs and follow the [Azure disk expansion procedure](https://learn.microsoft.com/azure/virtual-machines/linux/expand-disks)
 before increasing an existing disk. Grow the Ubuntu partition and filesystem
 as applicable; do not reformat the disk holding scratch files and logs.
+
+### Troubleshoot foundation deployment
+
+- **Bastion subnet NSG.** Keep client HTTPS limited to the approved, routable
+  public egress IP/CIDR. The `192.0.2.10/32` example is not routable. The
+  Bastion subnet uses the [required platform rules](https://docs.azure.cn/en-us/bastion/bastion-nsg),
+  including outbound `22` and `3389` to the `VirtualNetwork` service tag.
+  The Worker still has no public IP and allows inbound SSH only from the
+  Bastion subnet. Do not remove the NSG or open SSH to the internet.
+- **Automation account creation.** If `spe-automation` fails with
+  `Could not find the account`, inspect that nested deployment and check
+  that `Microsoft.Automation/automationAccounts` supports the chosen region
+  and API version in the selected subscription. The message alone does
+  not identify the cause. Do not enable local authentication or attach an
+  Automation identity to work around a creation failure.
+
+An incremental deployment can leave successful resources in place after
+another resource fails. Review deployment operations and rerun `what-if`
+with the same parameters after resolving the errors. Do not switch to
+complete mode or recreate the resource group to retry.
+
+### Generate the Worker SSH public key
+
+On the administrator workstation, open PowerShell with the
+[OpenSSH Client](https://learn.microsoft.com/en-us/azure/virtual-machines/linux/ssh-from-windows)
+installed. Generate a dedicated RSA key pair outside the repository. Use a
+passphrase when prompted; `-m PEM` makes the private key compatible with
+the [Bastion portal's SSH key login](https://learn.microsoft.com/en-us/azure/bastion/bastion-connect-vm-ssh-linux).
+
+```powershell
+$sshDirectory = Join-Path $HOME '.ssh'
+New-Item -ItemType Directory -Path $sshDirectory -Force -ErrorAction Stop | Out-Null
+$privateKeyPath = Join-Path $sshDirectory 'spe-worker-rsa'
+$publicKeyPath = "$privateKeyPath.pub"
+if ((Test-Path -LiteralPath $privateKeyPath) -or (Test-Path -LiteralPath $publicKeyPath)) {
+    throw 'The SSH key path already exists. Reuse an approved key pair or choose a new name.'
+}
+ssh-keygen -t rsa -b 4096 -m PEM -C 'spe-worker' -f $privateKeyPath
+if ($LASTEXITCODE -ne 0) { throw 'Worker SSH key generation failed.' }
+```
+
+In the same PowerShell session used for deployment, load **only the `.pub`
+file**. If reusing an approved RSA key pair, skip generation and set
+`$publicKeyPath` to the existing public key file.
+
+```powershell
+$publicKey = ([string](Get-Content -Raw -LiteralPath $publicKeyPath -ErrorAction Stop)).Trim()
+if ($publicKey -cnotmatch '^ssh-rsa [^\r\n]+$') { throw 'Expected a single-line OpenSSH RSA public key.' }
+$env:SPE_WORKER_SSH_PUBLIC_KEY = $publicKey
+```
+
+The [parameter example](../infra/main.example.bicepparam) reads this
+environment variable into `workerSshPublicKey`. Set it again in any new
+deployment shell. Keep `spe-worker-rsa` (no `.pub`) protected on the
+administrator workstation for Bastion login. Never pass it to Bicep, copy
+it to the Worker, or commit it to Git.
 
 ## Identity and network
 
@@ -257,6 +320,8 @@ lock is in the same `scratch` directory.
    PowerShell 7.6 and 7.4 jobs require extension version `1.1.23` or later.
 2. Connect through Bastion. Use the Portal SSH client or open a native tunnel
    using `bastionName` and `vmId` from the `hybridAutomation` deployment output.
+   Sign in as `workerAdminUsername` (default `speadmin`) with the private
+   key matching the [deployed public key](#generate-the-worker-ssh-public-key).
    Transfer files over the tunnel with an approved SSH/SCP client and verify
    the host key.
 

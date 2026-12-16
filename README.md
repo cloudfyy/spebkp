@@ -24,9 +24,10 @@ not take Entra app IDs or credentials as parameters. If the foundation
 is already deployed as intended, reuse its deployment outputs; creating
 an Entra app does not require redeploying Azure resources.
 
-Validate the templates and prepare a local parameter file. Set
-`$publicKeyPath` to your public SSH key and review the
-[Azure parameters](docs/configuration.md#azure-parameters) before deploying.
+Before deploying, [generate or load the Worker SSH public key](docs/configuration.md#generate-the-worker-ssh-public-key)
+in your deployment PowerShell session. Then validate the templates and
+prepare a local parameter file using the
+[Azure parameters](docs/configuration.md#azure-parameters).
 Replace the example Bastion client CIDR and confirm the worker VNet range
 does not overlap existing networks.
 
@@ -36,7 +37,6 @@ az bicep build --file .\infra\schedules.bicep --stdout | Out-Null
 if (-not (Test-Path -LiteralPath .\infra\main.local.bicepparam)) {
     Copy-Item .\infra\main.example.bicepparam .\infra\main.local.bicepparam
 }
-$env:SPE_WORKER_SSH_PUBLIC_KEY = (Get-Content -Raw -LiteralPath $publicKeyPath).Trim()
 ```
 
 Set `$tenantId`, `$subscriptionId`, and `$resourceGroup` to the SPE consuming

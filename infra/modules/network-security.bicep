@@ -92,14 +92,14 @@ resource endpointNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
 }
 
 var bastionRules = [
-  { name: 'client-https', direction: 'Inbound', source: bastionClientCidr, destination: '*', ports: ['443'] }
-  { name: 'gateway-manager', direction: 'Inbound', source: 'GatewayManager', destination: '*', ports: ['443'] }
-  { name: 'load-balancer', direction: 'Inbound', source: 'AzureLoadBalancer', destination: '*', ports: ['443'] }
-  { name: 'internal-in', direction: 'Inbound', source: 'VirtualNetwork', destination: 'VirtualNetwork', ports: ['8080', '5701'] }
-  { name: 'worker-ssh', direction: 'Outbound', source: '*', destination: workerPrefix, ports: ['22', '3389'] }
-  { name: 'azure-metering', direction: 'Outbound', source: '*', destination: 'AzureCloud', ports: ['443'] }
-  { name: 'internal-out', direction: 'Outbound', source: 'VirtualNetwork', destination: 'VirtualNetwork', ports: ['8080', '5701'] }
-  { name: 'certificate-validation', direction: 'Outbound', source: '*', destination: 'Internet', ports: ['80'] }
+  { name: 'client-https', direction: 'Inbound', source: bastionClientCidr, destination: '*', ports: ['443'], protocol: 'Tcp' }
+  { name: 'gateway-manager', direction: 'Inbound', source: 'GatewayManager', destination: '*', ports: ['443'], protocol: 'Tcp' }
+  { name: 'load-balancer', direction: 'Inbound', source: 'AzureLoadBalancer', destination: '*', ports: ['443'], protocol: 'Tcp' }
+  { name: 'internal-in', direction: 'Inbound', source: 'VirtualNetwork', destination: 'VirtualNetwork', ports: ['8080', '5701'], protocol: '*' }
+  { name: 'worker-ssh', direction: 'Outbound', source: '*', destination: 'VirtualNetwork', ports: ['22', '3389'], protocol: '*' }
+  { name: 'azure-metering', direction: 'Outbound', source: '*', destination: 'AzureCloud', ports: ['443'], protocol: 'Tcp' }
+  { name: 'internal-out', direction: 'Outbound', source: 'VirtualNetwork', destination: 'VirtualNetwork', ports: ['8080', '5701'], protocol: '*' }
+  { name: 'certificate-validation', direction: 'Outbound', source: '*', destination: 'Internet', ports: ['80'], protocol: '*' }
 ]
 var bastionAllows = [for (rule, i) in bastionRules: {
   name: rule.name
@@ -107,7 +107,7 @@ var bastionAllows = [for (rule, i) in bastionRules: {
     priority: 100 + i * 10
     direction: rule.direction
     access: 'Allow'
-    protocol: 'Tcp'
+    protocol: rule.protocol
     sourceAddressPrefix: rule.source
     sourcePortRange: '*'
     destinationAddressPrefix: rule.destination

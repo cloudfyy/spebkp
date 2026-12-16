@@ -24,6 +24,7 @@
 *.json
 *.jsonl
 *.bicepparam
+dev.bicepparam
 !infra/main.example.bicepparam
 !global.json
 !packages.lock.json

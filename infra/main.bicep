@@ -101,6 +101,10 @@ var cloudProfiles = {
 var profile = cloudProfiles[environment().name][cloud]
 var suffix = uniqueString(resourceGroup().id)
 var roles = ['backup', 'restore']
+var workerIdentityNames = {
+  backup: 'id-spe-backup-${suffix}'
+  restore: 'id-spe-restore-${suffix}'
+}
 
 module workerRouteTable './modules/worker-routes.bicep' = {
   name: 'spe-worker-routes'
@@ -199,7 +203,7 @@ module archivePolicy './modules/blob-immutability.bicep' = if (configureArchiveP
 module identities './modules/managed-identity.bicep' = [for role in roles: {
   name: 'spe-${role}-identity'
   params: {
-    name: 'id-spe-${role}-${suffix}'
+    name: workerIdentityNames[role]
     location: profile.location
     tags: tags
   }
@@ -333,10 +337,12 @@ module ubuntu './modules/worker-vm.bicep' = {
     sshPublicKey: workerSshPublicKey
     size: workerVmSize
     scratchSizeGiB: workerScratchSizeGiB
-    backupIdentityId: identities[0].outputs.id
-    restoreIdentityId: identities[1].outputs.id
+    // ARM what-if must be able to resolve the VM's identity map keys without module outputs.
+    backupIdentityId: resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', workerIdentityNames.backup)
+    restoreIdentityId: resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', workerIdentityNames.restore)
     tags: tags
   }
+  dependsOn: [identities]
 }
 
 module hybridWorker './modules/hybrid-worker.bicep' = {
