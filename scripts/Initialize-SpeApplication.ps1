@@ -123,22 +123,25 @@ function Invoke-SpeRequest {
 }
 
 function Get-SpeGraphRole {
-    foreach ($spn in @("$($cloudSettings.graph)/", $cloudSettings.graph)) {
-        $resources = @(Invoke-SpeAz 'locate Microsoft Graph' @('ad', 'sp', 'list', '--spn', $spn, '--output', 'json') |
-            ConvertFrom-Json)
-        if ($resources.Count -eq 0) { continue }
-        if ($resources.Count -ne 1) { break }
-        $roles = @($resources[0].appRoles | Where-Object {
-            $_.value -ceq $permissionName -and $_.isEnabled -eq $true -and 'Application' -in $_.allowedMemberTypes
-        })
-        $resourceId = $resources[0].appId -as [guid]
-        $roleId = if ($roles.Count -eq 1) { $roles[0].id -as [guid] }
-        if ($resourceId -and $resourceId -ne [guid]::Empty -and $roleId -and $roleId -ne [guid]::Empty) {
-            return @{ resourceId = $resourceId; roleId = $roleId }
-        }
-        break
+    # The Graph endpoint hostname is not necessarily a registered service principal name.
+    $resourceId = '00000003-0000-0000-c000-000000000000'
+    $resource = Invoke-SpeAz 'read Microsoft Graph in the selected tenant; verify directory read access' @(
+        'ad', 'sp', 'show', '--id', $resourceId, '--query', '{appId:appId,appRoles:appRoles}', '--output', 'json'
+    ) | ConvertFrom-Json -NoEnumerate
+    if ($resource -isnot [pscustomobject] -or $resource.appId -ne $resourceId -or $resource.appRoles -isnot [array]) {
+        throw 'Azure CLI did not return verifiable Microsoft Graph application role metadata for the selected tenant.'
     }
-    throw 'Could not uniquely resolve the Microsoft Graph application role in the selected cloud and tenant.'
+    $roles = @($resource.appRoles | Where-Object {
+        $_.value -ceq $permissionName -and $_.isEnabled -is [bool] -and $_.isEnabled -and 'Application' -cin $_.allowedMemberTypes
+    })
+    if ($roles.Count -eq 0) {
+        throw "An enabled $permissionName application role was not found on Microsoft Graph. Verify availability in the consuming tenant before creating the apps."
+    }
+    $roleId = if ($roles.Count -eq 1) { $roles[0].id -as [guid] }
+    if (-not $roleId -or $roleId -eq [guid]::Empty) {
+        throw "Microsoft Graph returned an ambiguous or invalid ID for the $permissionName application role."
+    }
+    return @{ resourceId = $resourceId; roleId = $roleId }
 }
 
 function Get-SpeDedicatedApplication {

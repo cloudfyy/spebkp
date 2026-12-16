@@ -15,9 +15,20 @@ whole directory; the worker runs `SpeBackup` directly and needs the .NET 10 runt
 
 ## Deploy
 
+### Azure foundation
+
+You can deploy the foundation after registering the Entra apps, even if
+admin consent, SPE container-type grants, or app credentials are still
+pending. [main.bicep](infra/main.bicep) creates the Azure resources and does
+not take Entra app IDs or credentials as parameters. If the foundation
+is already deployed as intended, reuse its deployment outputs; creating
+an Entra app does not require redeploying Azure resources.
+
 Validate the templates and prepare a local parameter file. Set
 `$publicKeyPath` to your public SSH key and review the
 [Azure parameters](docs/configuration.md#azure-parameters) before deploying.
+Replace the example Bastion client CIDR and confirm the worker VNet range
+does not overlap existing networks.
 
 ```powershell
 az bicep build --file .\infra\main.bicep --stdout | Out-Null
@@ -28,19 +39,22 @@ if (-not (Test-Path -LiteralPath .\infra\main.local.bicepparam)) {
 $env:SPE_WORKER_SSH_PUBLIC_KEY = (Get-Content -Raw -LiteralPath $publicKeyPath).Trim()
 ```
 
-Set `$subscriptionId` and `$resourceGroup` to the approved targets. For
-Global, change `$cloud` and `cloud` in the local parameter file to `global`.
+Set `$tenantId`, `$subscriptionId`, and `$resourceGroup` to the SPE consuming
+tenant, approved subscription, and existing resource group. Use the same
+cloud and tenant as the Entra apps. For Global, change `$cloud` and `cloud`
+in the local parameter file to `global`.
 
 ```powershell
 $cloud = 'china'
 $azureCloud = if ($cloud -eq 'china') { 'AzureChinaCloud' } else { 'AzureCloud' }
 az cloud set --name $azureCloud
-az login
+az login --tenant "$tenantId" --output none
 az account set --subscription $subscriptionId
 az deployment group what-if --resource-group $resourceGroup --parameters .\infra\main.local.bicepparam
 ```
 
-After reviewing `what-if`, deploy incrementally:
+After confirming `what-if` shows only the intended changes, deploy
+incrementally:
 
 ```powershell
 $outputs = az deployment group create --resource-group $resourceGroup --mode Incremental --parameters .\infra\main.local.bicepparam --query properties.outputs --output json |
@@ -48,8 +62,12 @@ $outputs = az deployment group create --resource-group $resourceGroup --mode Inc
 $hybrid = $outputs.hybridAutomation.value
 ```
 
-Configure the [backup and restore applications](docs/configuration.md#configure-the-backup-and-restore-apps),
-then connect through Bastion and follow the
+### Worker and schedules
+
+Complete the [backup and restore app setup](docs/configuration.md#configure-the-backup-and-restore-apps):
+admin consent, SPE container-type grants, and credentials in the
+corresponding private Key Vaults. Use the matching `workers[].environment`
+outputs to configure the Worker, then connect through Bastion and follow the
 [Hybrid Worker installation steps](docs/configuration.md#install-the-worker).
 On the VM, after preparing the disk and staging the published files:
 

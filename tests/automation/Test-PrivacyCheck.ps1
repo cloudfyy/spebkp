@@ -30,7 +30,7 @@ try {
     $env:SPE_PRIVACY_DENYLIST_FILE = $null
 
     $path = Join-Path $repo 'sample notes.md'
-    $safe = 'Synthetic notes about the public Storage Blob Data Reader role 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1.'
+    $safe = 'Public IDs: Microsoft Graph 00000003-0000-0000-c000-000000000000 and Storage Blob Data Reader 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1.'
     $token = 'gh' + 'p_' + ('x' * 36)
     [IO.File]::WriteAllText($path, $safe)
     & git --no-pager -C $repo add -- 'sample notes.md'
@@ -40,6 +40,11 @@ try {
     & git --no-pager -C $repo add -- 'sample notes.md'
     [IO.File]::WriteAllText($path, $safe)
     Assert-Hook $false 'credential or signed URL' $token
+
+    $nonPublicId = [guid]::NewGuid().ToString()
+    [IO.File]::WriteAllText($path, $nonPublicId)
+    & git --no-pager -C $repo add -- 'sample notes.md'
+    Assert-Hook $false 'non-public UUID' $nonPublicId
 
     $marker = 'Fictional Customer Marker'
     $env:SPE_PRIVACY_DENYLIST_FILE = Join-Path $fixture.FullName 'denylist.txt'

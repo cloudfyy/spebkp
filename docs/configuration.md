@@ -76,10 +76,10 @@ bodies, authorization headers, or signed URLs.
 
 The [initialization script](../scripts/Initialize-SpeApplication.ps1) runs
 one phase for one application at a time. Without `-Apply`, it previews only
-and does not contact Azure. Run it from PowerShell 7.5+ on an authorized
-host. Set `$cloud` to `china` or `global` and `$tenantId` to the consuming
-tenant. Use the same Azure CLI cloud and tenant for Entra and Key Vault
-operations. Do not copy app IDs, tenant settings or credentials into Git.
+and does not contact Azure. Run the commands from the repository root in
+PowerShell 7.5+ with Azure CLI installed. Use the same Azure CLI cloud and
+tenant for Entra and Key Vault operations. Do not copy app IDs, tenant
+settings or credentials into Git.
 
 Both apps need the Microsoft Graph **application** role
 `FileStorageContainer.Selected` with consuming-tenant admin consent.
@@ -98,22 +98,69 @@ backup app `writeContent`, or give either app `full` or membership-write
 permissions for these operations. Target provisioning and container grant
 recovery each use a separate app.
 
-1. **Register the apps.** Set `$appSetup = @{ Cloud = $cloud; TenantId = $tenantId }`.
-   Preview each command by omitting `-Apply`. Apply with an identity
-   authorized to register applications and create their service principals.
-   The script requests the Graph application role but does not consent to it.
-   If registration is interrupted, inspect the intended app name in Entra
-   before retrying instead of creating duplicates.
+1. **Preview and register the two single-tenant apps.** Enter the tenant ID
+   where the SPE containers are used. Select `china` for Azure China or
+   `global` for Azure Global. Preview both registrations before signing in:
 
    ```powershell
+   $cloud = 'china' # Use 'global' for Azure Global.
+   $tenantId = [guid](Read-Host 'Enter the SPE consuming tenant ID')
+   $appSetup = @{ Cloud = $cloud; TenantId = $tenantId }
+
+   .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Backup -AppName 'SPE Backup'
+   .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Restore -AppName 'SPE Restore'
+   ```
+
+   Both previews should show `Phase = Register`, `Applied = False`, and
+   `GraphApplicationPermission = FileStorageContainer.Selected`. In the
+   same PowerShell session, sign in with an operator authorized to register
+   applications and create their service principals, then apply:
+
+   ```powershell
+   $ErrorActionPreference = 'Stop'
+   $PSNativeCommandUseErrorActionPreference = $true
+   $azureCloud = if ($cloud -eq 'china') { 'AzureChinaCloud' } else { 'AzureCloud' }
+   az cloud set --name $azureCloud
+   az login --tenant "$tenantId" --output none
+
    $backup = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Backup -AppName 'SPE Backup' -Apply
    $restore = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Restore -AppName 'SPE Restore' -Apply
    ```
 
-2. **Grant administrator consent.** In Entra, review each app's requested
-   API permissions and confirm the only request is the Microsoft Graph
-   application role `FileStorageContainer.Selected`. An authorized
-   consuming-tenant administrator then grants consent in the portal or runs:
+   On success, both results have `Applied = True`. Keep
+   `$backup.SPE_BACKUP_CLIENT_ID` and `$restore.SPE_RESTORE_CLIENT_ID` privately.
+   These are Application (client) IDs, not object IDs. Registration requests
+   the Graph role but does not grant consent, change SPE authorization, or
+   create credentials. If an app name already exists or registration is
+   interrupted, inspect the app and its service principal in Entra before
+   retrying instead of creating duplicates.
+
+   The script [looks up Microsoft Graph by its public app ID](https://learn.microsoft.com/en-us/cli/azure/ad/app/permission#az-ad-app-permission-add)
+   in the active cloud and tenant. If this check fails before registration,
+   verify the role from the same Azure CLI session:
+
+   ```powershell
+   az ad sp show --id 00000003-0000-0000-c000-000000000000 `
+       --query "appRoles[?value=='FileStorageContainer.Selected'].{Role:value,Enabled:isEnabled,MemberTypes:allowedMemberTypes}" `
+       --output json
+   ```
+
+   Expect one enabled role with `Application` in `MemberTypes`. If the
+   lookup is denied, check the operator's directory read access. If the role
+   is missing or disabled, confirm availability with the consuming-tenant
+   administrator; do not substitute a broader Graph permission.
+
+   After registration, you can proceed to the [Azure foundation deployment](../README.md#azure-foundation)
+   without waiting for the remaining app setup. Complete consent and SPE
+   grants before running backup or restore, and store the credentials in the
+   corresponding private vaults once they are available.
+
+2. **Grant administrator consent separately.** In the consuming tenant,
+   open **Entra ID > App registrations > the app > API permissions** for
+   each app. Confirm that the only request is the Microsoft Graph
+   **application** permission `FileStorageContainer.Selected`. An
+   administrator authorized to consent to Microsoft Graph application
+   roles can select **Grant admin consent** in the portal or run:
 
    ```powershell
    az ad app permission admin-consent --id $backup.SPE_BACKUP_CLIENT_ID

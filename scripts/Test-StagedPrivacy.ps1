@@ -51,14 +51,18 @@ if ($null -ne $env:SPE_PRIVACY_DENYLIST_FILE) {
 $credentialPattern = '(?i)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\b(?:AccountKey|SharedAccessKey|SharedAccessSignature|DefaultEndpointsProtocol)\s*=|[?&](?:sig|client_secret|access_token)=|\b(?:github_pat_|gh[pousr]_|xox[baprs]-|sk-proj-)[a-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'
 $literalCredentialPattern = '(?i)\b(?:client[_-]?secret|access[_-]?token|password|account[_-]?key)\b["'']?\s*[:=]\s*["''][a-z0-9._~+\/=-]{18,}["'']'
 $blockedPath = '(?i)(?:^|/)\.env(?:\.|$)|\.local(?:\.|$)|^(?:\.azure|artifacts|backup|scratch)/|\.(?:docx?|xlsx?|pdf|csv|pfx|p12|pem|key|zip|jsonl|log)$'
-$publicRoleIds = @('4633458b-17de-408a-b874-0445c86b69e6', '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1')
+$publicIds = @(
+    '4633458b-17de-408a-b874-0445c86b69e6'
+    '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
+    '00000003-0000-0000-c000-000000000000' # Microsoft Graph app ID: https://learn.microsoft.com/graph/permissions-reference
+)
 
 function Find-PrivacyIssues([string] $Text) {
     if ($Text -match $credentialPattern -or $Text -match $literalCredentialPattern) { 'credential or signed URL' }
     if ($Text -match '(?i)\b[A-Z]:[\\/]+(?:Users|Documents and Settings)[\\/]+') { 'personal filesystem path' }
     if ($Text -match '\bb![a-zA-Z0-9_-]{20,}') { 'SPE container identifier' }
     foreach ($hit in [regex]::Matches($Text, '(?i)\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b')) {
-        if ($hit.Value -notin $publicRoleIds) { 'non-public UUID'; break }
+        if ($hit.Value -notin $publicIds) { 'non-public UUID'; break }
     }
     foreach ($hit in [regex]::Matches($Text, '(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b')) {
         if ($hit.Value -notmatch '@(?:[a-z0-9-]+\.)*(?:example\.(?:invalid|com|net|org)|users\.noreply\.github\.com)$') {

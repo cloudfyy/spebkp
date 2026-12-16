@@ -5,7 +5,7 @@ $script = Join-Path $root 'scripts' 'Initialize-SpeApplication.ps1'
 $tenant = [guid]::NewGuid()
 $app = [guid]::NewGuid()
 $objectId = [guid]::NewGuid()
-$apiApp = [guid]::NewGuid()
+$apiApp = '00000003-0000-0000-c000-000000000000'
 $apiRole = [guid]::NewGuid()
 $owner = [guid]::NewGuid()
 $other = [guid]::NewGuid()
@@ -15,6 +15,7 @@ $fixture = @{
     login = 'https://login.partner.microsoftonline.cn'; vault = 'https://synthetic' + '.vault.azure.cn'
     az = [Collections.Generic.List[object]]::new(); requests = [Collections.Generic.List[object]]::new()
     existingApp = $false; registrationEtag = 'registration-before'; rejectUpdate = $false; foreignPage = $false
+    graphRoleAvailable = $true
     grants = @(
         @{ appId = "$owner"; applicationPermissions = @('full'); delegatedPermissions = @('full') },
         @{ appId = "$other"; applicationPermissions = @('readContent'); delegatedPermissions = @() }
@@ -42,12 +43,17 @@ function az {
         'account get-access-token' { return 'synthetic-service-token' }
     }
     switch ("$($args[0]) $($args[1]) $($args[2])") {
-        'ad sp list' {
-            Assert-Test ("$($fixture.graph)/" -in $args) 'The script looked for Graph in another cloud.'
-            return (ConvertTo-Json -Depth 4 -InputObject @(@{
-                appId = "$apiApp"
-                appRoles = @(@{ id = "$apiRole"; value = 'FileStorageContainer.Selected'; allowedMemberTypes = @('Application'); isEnabled = $true })
-            }))
+        'ad sp list' { return '[]' }
+        'ad sp show' {
+            Assert-Test ($args[3] -eq '--id' -and $args[4] -eq $apiApp) 'The lookup did not use the Microsoft Graph application ID.'
+            $roles = @(
+                @{ id = [guid]::NewGuid(); value = 'FileStorageContainer.Selected'; allowedMemberTypes = @('Application'); isEnabled = $false }
+                @{ id = [guid]::NewGuid(); value = 'FileStorageContainer.Selected'; allowedMemberTypes = @('User'); isEnabled = $true }
+            )
+            if ($fixture.graphRoleAvailable) {
+                $roles += @{ id = "$apiRole"; value = 'FileStorageContainer.Selected'; allowedMemberTypes = @('Application'); isEnabled = $true }
+            }
+            return (ConvertTo-Json -Depth 4 -InputObject @{ appId = $apiApp; appRoles = $roles })
         }
         'ad app list' {
             if ($fixture.existingApp) { return '[{"displayName":"Backup Service"}]' }
@@ -144,6 +150,12 @@ $apps = & $script @backup -Apply
 Assert-Test ($apps.Applied -and $apps.SPE_BACKUP_CLIENT_ID -eq "$app" -and $fixture.requests.Count -eq 0 -and
     @($fixture.az | Where-Object { 'admin-consent' -in $_ -or 'credential' -in $_ }).Count -eq 0) `
     'Registration performed consent or credential operations.'
+$fixture.graphRoleAvailable = $false
+$callsBefore = $fixture.az.Count
+Assert-Failure { & $script @backup -Apply } 'enabled FileStorageContainer.Selected application role was not found'
+Assert-Test (@($fixture.az | Select-Object -Skip $callsBefore | Where-Object { 'create' -in $_ }).Count -eq 0) `
+    'Registration created an app or service principal without the enabled Graph role.'
+$fixture.graphRoleAvailable = $true
 $fixture.existingApp = $true
 Assert-Failure { & $script @backup -Apply } 'already exists'
 $fixture.existingApp = $false
