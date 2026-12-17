@@ -19,10 +19,12 @@ whole directory; the worker runs `SpeBackup` directly and needs the .NET 10 runt
 
 You can deploy the foundation after registering the Entra apps, even if
 admin consent, SPE container-type grants, or app credentials are still
-pending. [main.bicep](infra/main.bicep) creates the Azure resources and does
-not take Entra app IDs or credentials as parameters. If the foundation
-is already deployed as intended, reuse its deployment outputs; creating
-an Entra app does not require redeploying Azure resources.
+pending. [main.bicep](infra/main.bicep) creates the Azure resources around an
+[existing Automation account](docs/configuration.md#select-the-existing-automation-account),
+whose full resource ID is required. The template does not take Entra app IDs
+or credentials as parameters. If the foundation is already deployed as
+intended, reuse its deployment outputs; creating an Entra app does not
+require redeploying Azure resources.
 
 Before deploying, [generate or load the Worker SSH public key](docs/configuration.md#generate-the-worker-ssh-public-key)
 in your deployment PowerShell session. Then validate the templates and
@@ -50,11 +52,12 @@ $azureCloud = if ($cloud -eq 'china') { 'AzureChinaCloud' } else { 'AzureCloud' 
 az cloud set --name $azureCloud
 az login --tenant "$tenantId" --output none
 az account set --subscription $subscriptionId
+$env:SPE_AUTOMATION_ACCOUNT_ID = Read-Host 'Paste the existing Automation account resource ID'
 az deployment group what-if --resource-group $resourceGroup --parameters .\infra\main.local.bicepparam
 ```
 
-After confirming `what-if` shows only the intended changes, deploy
-incrementally:
+After confirming `what-if` shows only the intended changes and does not
+create or update the Automation account itself, deploy incrementally:
 
 ```powershell
 $outputs = az deployment group create --resource-group $resourceGroup --mode Incremental --parameters .\infra\main.local.bicepparam --query properties.outputs --output json |
@@ -65,8 +68,9 @@ $hybrid = $outputs.hybridAutomation.value
 ### Worker and schedules
 
 Complete the [backup and restore app setup](docs/configuration.md#configure-the-backup-and-restore-apps):
-admin consent, SPE container-type grants, and credentials in the
-corresponding private Key Vaults. Use the matching `workers[].environment`
+admin consent, SPE container-type grants, and either
+[Worker certificates](docs/configuration.md#authenticate-with-a-worker-certificate)
+or credentials in the corresponding private Key Vaults. Use the matching `workers[].environment`
 outputs to configure the Worker, then connect through Bastion and follow the
 [Hybrid Worker installation steps](docs/configuration.md#install-the-worker).
 On the VM, after preparing the disk and staging the published files:

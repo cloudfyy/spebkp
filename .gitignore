@@ -11,6 +11,7 @@
 *.local.*
 *.pfx
 *.p12
+*.cer
 *.pem
 *.key
 *.doc
@@ -31,3 +32,6 @@ dev.bicepparam
 /artifacts/
 /backup/
 /scratch/
+spe-backup.cer
+spe-restore.cer
+connection-info.txt

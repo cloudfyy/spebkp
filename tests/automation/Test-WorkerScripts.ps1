@@ -28,6 +28,9 @@ function Invoke-FakeSpeBackup {
         ScratchDirectory = $env:SPE_SCRATCH_DIR
         TransferConcurrency = $env:SPE_TRANSFER_CONCURRENCY
         TransferBudget = $env:SPE_TRANSFER_MAX_BYTES
+        BackupCertificate = $env:SPE_BACKUP_CERTIFICATE_PATH
+        BackupSecret = $env:SPE_BACKUP_SECRET_NAME
+        Vault = $env:SPE_VAULT_URL
     })
     $global:LASTEXITCODE = 0
     switch ($args[0]) {
@@ -171,6 +174,36 @@ try {
     Assert-Test ($null -eq $fixtureState.calls[-1].LogContainer -and $fixtureState.calls[-1].LogDirectory -eq '/var/lib/spe-backup/logs' `
         -and $null -eq $fixtureState.calls[-1].TransferConcurrency -and $null -eq $fixtureState.calls[-1].TransferBudget) `
         'A legacy worker configuration did not retain default transfer and logging behavior.'
+
+    $backupEnv = $workerConfig.backup.environment
+    $backupEnv.Remove('SPE_BACKUP_SECRET_NAME')
+    $backupEnv.Remove('SPE_VAULT_URL')
+    $backupEnv.SPE_BACKUP_CERTIFICATE_PATH = '/etc/spe-backup/certificates/spe-backup.example/spe-backup.pem'
+    $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
+    $certProbe = $fixtureState.calls[-1]
+    Assert-Test ($certProbe.BackupCertificate -eq $backupEnv.SPE_BACKUP_CERTIFICATE_PATH -and
+        $null -eq $certProbe.BackupSecret -and $null -eq $certProbe.Vault) `
+        'The certificate worker configuration did not clear the inherited secret and Vault settings.'
+
+    $backupEnv.SPE_BACKUP_SECRET_NAME = 'backup-secret-name'
+    $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
+    $callCount = $fixtureState.calls.Count
+    $caught = $false
+    try {
+        & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app
+    } catch {
+        if ($_.Exception.Message -notmatch 'Configure exactly one of SPE_BACKUP_CERTIFICATE_PATH and SPE_BACKUP_SECRET_NAME') { throw }
+        $caught = $true
+    }
+    Assert-Test ($caught -and $fixtureState.calls.Count -eq $callCount) 'Conflicting credentials did not stop the job.'
+
+    $backupEnv.Remove('SPE_BACKUP_CERTIFICATE_PATH')
+    $backupEnv.SPE_VAULT_URL = $environment.SPE_VAULT_URL
+    $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
+    Assert-Test ($null -eq $fixtureState.calls[-1].BackupCertificate -and $fixtureState.calls[-1].BackupSecret -eq 'backup-secret-name') `
+        'The worker did not clear an inherited certificate path in secret mode.'
 
     $fixtureState.mounted = $false
     $callCount = $fixtureState.calls.Count

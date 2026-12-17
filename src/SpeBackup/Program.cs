@@ -166,7 +166,7 @@ catch (RequestFailedException error)
 catch (AuthenticationFailedException)
 {
     return ReportFailure(FailureCategory.Authentication,
-        "Authentication failed. Check the managed identity, selected cloud's app registration, and Key Vault secret.");
+        "Authentication failed. Check the managed identity, app registration in the selected cloud, and configured certificate or Key Vault secret.");
 }
 catch (HttpRequestException)
 {

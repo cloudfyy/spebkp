@@ -7,6 +7,9 @@ param location string
 @description('Private IPv4 range for the virtual network, /24 or larger.')
 param addressPrefix string
 
+@description('Apply the subnet NSG to private endpoint traffic.')
+param enforcePrivateEndpointNsg bool
+
 @description('Approved public source range for Bastion HTTPS.')
 param bastionClientCidr string
 
@@ -61,7 +64,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2023-11-01' = {
         properties: {
           addressPrefix: endpointPrefix
           defaultOutboundAccess: false
-          privateEndpointNetworkPolicies: 'NetworkSecurityGroupEnabled'
+          privateEndpointNetworkPolicies: enforcePrivateEndpointNsg ? 'NetworkSecurityGroupEnabled' : 'Disabled'
           networkSecurityGroup: {
             id: security.outputs.endpointNsgId
           }

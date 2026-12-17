@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Azure.Core;
@@ -504,6 +505,57 @@ public sealed class GraphTests
         Assert.Throws<ToolException>(() => Cloud.ServiceOrigin(chinaBlob, global.StorageSuffix, "SPE_BLOB_URL"));
         Assert.Throws<ToolException>(() => Cloud.ServiceOrigin(globalVault, china.VaultSuffix, "SPE_VAULT_URL"));
         Assert.Throws<ToolException>(() => Cloud.ForSetting("unknown"));
+    }
+
+    [Theory]
+    [InlineData("BACKUP")]
+    [InlineData("RESTORE")]
+    public async Task Worker_certificate_mode_does_not_require_a_vault_or_fall_back_to_a_secret(string role)
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=spe-worker-test", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var now = DateTimeOffset.UtcNow;
+        using var certificate = request.CreateSelfSigned(now.AddMinutes(-1), now.AddDays(1));
+        using var client = Client();
+        var directory = Directory.CreateTempSubdirectory("spe-test-certificate-");
+        var path = Path.Combine(directory.FullName, "worker.pem");
+        var secretSetting = $"SPE_{role}_SECRET_NAME";
+        var certificateSetting = $"SPE_{role}_CERTIFICATE_PATH";
+        var settings = new Dictionary<string, string?>
+        {
+            ["SPE_TENANT_ID"] = Guid.NewGuid().ToString("D"),
+            [$"SPE_{role}_CLIENT_ID"] = Guid.NewGuid().ToString("D"),
+            ["SPE_MI_CLIENT_ID"] = null,
+            ["SPE_VAULT_URL"] = null,
+            [secretSetting] = null,
+            [certificateSetting] = path
+        };
+        var original = settings.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            await File.WriteAllTextAsync(path, certificate.ExportCertificatePem() + "\n" + key.ExportPkcs8PrivateKeyPem());
+            foreach (var (name, value) in settings)
+                Environment.SetEnvironmentVariable(name, value);
+
+            var service = new AzureServices(Cloud.China);
+            Assert.Equal("b!fixture", (await service.DriveAsync(client, "b!fixture", role, default)).ContainerId);
+
+            Environment.SetEnvironmentVariable(secretSetting, "not-a-fallback");
+            var conflict = await Assert.ThrowsAsync<ToolException>(() => service.DriveAsync(client, "b!fixture", role, default));
+            Assert.Contains("Configure only one", conflict.Message);
+
+            Environment.SetEnvironmentVariable(secretSetting, null);
+            Environment.SetEnvironmentVariable(certificateSetting, Path.Combine(directory.FullName, "uninstalled.pem"));
+            var missing = await Assert.ThrowsAsync<ToolException>(() => service.DriveAsync(client, "b!fixture", role, default));
+            Assert.Contains("existing PEM file", missing.Message);
+        }
+        finally
+        {
+            foreach (var (name, value) in original)
+                Environment.SetEnvironmentVariable(name, value);
+            File.Delete(path);
+            directory.Delete();
+        }
     }
 
     [Theory]

@@ -82,9 +82,19 @@ internal sealed class AzureServices(Cloud cloud)
     {
         var tenant = GuidValue("SPE_TENANT_ID");
         var app = GuidValue($"SPE_{role}_CLIENT_ID");
-        var secretName = Required($"SPE_{role}_SECRET_NAME");
+        var secretSetting = $"SPE_{role}_SECRET_NAME";
+        var certificateSetting = $"SPE_{role}_CERTIFICATE_PATH";
+        if (role is ("BACKUP" or "RESTORE") && Environment.GetEnvironmentVariable(certificateSetting) is not null)
+        {
+            if (Environment.GetEnvironmentVariable(secretSetting) is not null)
+                throw new ToolException($"Configure only one of {certificateSetting} and {secretSetting}.");
+            return new ClientCertificateCredential(tenant, app, WorkerCertificatePath(certificateSetting),
+                new ClientCertificateCredentialOptions { AuthorityHost = cloud.Authority });
+        }
+
+        var secretName = Required(secretSetting);
         if (secretName.Length > 127 || !secretName.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
-            throw new ToolException($"SPE_{role}_SECRET_NAME is not a valid Key Vault secret name.");
+            throw new ToolException($"{secretSetting} is not a valid Key Vault secret name.");
         var vaultUrl = Cloud.ServiceOrigin(Required("SPE_VAULT_URL"), cloud.VaultSuffix, "SPE_VAULT_URL");
         var vault = new SecretClient(vaultUrl, identity);
         var secret = (await vault.GetSecretAsync(secretName, cancellationToken: ct)).Value;
@@ -94,6 +104,18 @@ internal sealed class AzureServices(Cloud cloud)
         {
             AuthorityHost = cloud.Authority
         });
+    }
+
+    private static string WorkerCertificatePath(string setting)
+    {
+        var path = Required(setting);
+        if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".pem", StringComparison.OrdinalIgnoreCase))
+            throw new ToolException($"{setting} must be the absolute path to the Worker PEM certificate and private key.");
+        var file = new FileInfo(path);
+        _ = ProtectedDirectory(file.DirectoryName ?? throw new ToolException($"{setting} must name a PEM file."), setting);
+        if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new ToolException($"{setting} must identify an existing PEM file and cannot be a symbolic link.");
+        return file.FullName;
     }
 
     public static ScratchDisk GetScratchDisk()

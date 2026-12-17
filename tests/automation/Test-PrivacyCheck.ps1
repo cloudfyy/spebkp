@@ -65,6 +65,11 @@ try {
     & git --no-pager -C $repo rm --cached --quiet -- 'binary.dat'
     Assert-Hook $true 'Privacy check passed'
 
+    [IO.File]::WriteAllText((Join-Path $repo 'worker.cer'), $safe)
+    & git --no-pager -C $repo add -- 'worker.cer'
+    Assert-Hook $false 'private file type or path'
+    & git --no-pager -C $repo rm --cached --quiet -- 'worker.cer'
+
     $env:SPE_PRIVACY_DENYLIST_FILE = Join-Path $fixture.FullName 'missing.txt'
     Assert-Hook $false 'configured private denylist could not be read'
     'Privacy hook tests passed.'

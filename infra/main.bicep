@@ -13,6 +13,9 @@ param location string = resourceGroup().location
 @description('Non-overlapping private IPv4 CIDR of /24 or larger. Four /26 subnets are allocated from it.')
 param vnetAddressPrefix string
 
+@description('Apply the subnet NSG to private endpoint traffic. Set false only as an approved exception in an isolated VNet.')
+param enforcePrivateEndpointNsg bool = true
+
 @description('Approved public IP or CIDR allowed to connect to Azure Bastion over HTTPS.')
 param bastionClientCidr string
 
@@ -32,6 +35,10 @@ param workerScratchSizeGiB int = 128
 
 @description('Additional approved HTTPS FQDNs for the worker, for example an enterprise package mirror.')
 param workerExtraHttpsFqdns string[] = []
+
+@description('Full ARM resource ID of an existing Automation account in the deployment resource group and region.')
+@minLength(1)
+param automationAccountId string
 
 @description('Use private Automation Hybrid Worker connectivity if supported in the target region. Global defaults to private; China defaults to HTTPS through Azure Firewall.')
 param automationPrivateLink bool = cloud == 'global'
@@ -121,6 +128,7 @@ module network './modules/network.bicep' = {
     name: 'vnet-spe-${suffix}'
     location: profile.location
     addressPrefix: vnetAddressPrefix
+    enforcePrivateEndpointNsg: enforcePrivateEndpointNsg
     bastionClientCidr: bastionClientCidr
     workerRouteTableId: workerRouteTable.outputs.id
     tags: tags
@@ -298,10 +306,9 @@ module blobAccess './modules/blob-access.bicep' = {
 module automation './modules/automation-account.bicep' = {
   name: 'spe-automation'
   params: {
-    name: 'aa-spe-${suffix}'
+    automationAccountId: automationAccountId
     location: profile.location
     privateAccess: automationPrivateLink
-    tags: tags
   }
 }
 

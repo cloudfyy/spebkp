@@ -31,9 +31,23 @@ $settings = $config[$role]
 if ($null -eq $settings -or $null -eq $settings.environment) { throw "Missing $role worker configuration." }
 
 $prefix = "SPE_$($role.ToUpperInvariant())"
+$certificateKey = "${prefix}_CERTIFICATE_PATH"
+$secretKey = "${prefix}_SECRET_NAME"
+$useCertificate = $settings.environment.Contains($certificateKey)
+if ($useCertificate -eq $settings.environment.Contains($secretKey)) {
+    throw "Configure exactly one of $certificateKey and $secretKey."
+}
 $keys = @('SPE_CLOUD', 'SPE_TENANT_ID', 'SPE_BLOB_URL', 'SPE_STATE_CONTAINER',
-    'SPE_ARCHIVE_CONTAINER', 'SPE_MI_CLIENT_ID', 'SPE_VAULT_URL', "${prefix}_CLIENT_ID", "${prefix}_SECRET_NAME")
-foreach ($key in @('SPE_LOG_CONTAINER', 'SPE_TRANSFER_CONCURRENCY', 'SPE_TRANSFER_MAX_BYTES')) {
+    'SPE_ARCHIVE_CONTAINER', 'SPE_MI_CLIENT_ID', "${prefix}_CLIENT_ID")
+$optionalKeys = @('SPE_LOG_CONTAINER', 'SPE_TRANSFER_CONCURRENCY', 'SPE_TRANSFER_MAX_BYTES')
+if ($useCertificate) {
+    $keys += $certificateKey
+    $optionalKeys += 'SPE_VAULT_URL', $secretKey
+} else {
+    $keys += 'SPE_VAULT_URL', $secretKey
+    $optionalKeys += $certificateKey
+}
+foreach ($key in $optionalKeys) {
     if ($settings.environment.Contains($key)) {
         $keys += $key
     } elseif (Test-Path -LiteralPath "Env:$key") {

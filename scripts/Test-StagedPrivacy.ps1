@@ -50,7 +50,7 @@ if ($null -ne $env:SPE_PRIVACY_DENYLIST_FILE) {
 
 $credentialPattern = '(?i)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\b(?:AccountKey|SharedAccessKey|SharedAccessSignature|DefaultEndpointsProtocol)\s*=|[?&](?:sig|client_secret|access_token)=|\b(?:github_pat_|gh[pousr]_|xox[baprs]-|sk-proj-)[a-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'
 $literalCredentialPattern = '(?i)\b(?:client[_-]?secret|access[_-]?token|password|account[_-]?key)\b["'']?\s*[:=]\s*["''][a-z0-9._~+\/=-]{18,}["'']'
-$blockedPath = '(?i)(?:^|/)\.env(?:\.|$)|\.local(?:\.|$)|^(?:\.azure|artifacts|backup|scratch)/|\.(?:docx?|xlsx?|pdf|csv|pfx|p12|pem|key|zip|jsonl|log)$'
+$blockedPath = '(?i)(?:^|/)\.env(?:\.|$)|\.local(?:\.|$)|^(?:\.azure|artifacts|backup|scratch)/|\.(?:docx?|xlsx?|pdf|csv|pfx|p12|cer|pem|key|zip|jsonl|log)$'
 $publicIds = @(
     '4633458b-17de-408a-b874-0445c86b69e6'
     '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'

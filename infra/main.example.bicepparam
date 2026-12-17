@@ -1,6 +1,7 @@
 using './main.bicep'
 
 param cloud = 'china'
+param automationAccountId = readEnvironmentVariable('SPE_AUTOMATION_ACCOUNT_ID')
 param vnetAddressPrefix = '10.42.0.0/24'
 param archiveRetentionDays = 365
 param enableBlobRaGrs = false

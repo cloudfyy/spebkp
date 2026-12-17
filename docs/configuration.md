@@ -21,8 +21,9 @@ Standard and Azure Firewall Standard.
 Copy [main.example.bicepparam](../infra/main.example.bicepparam) to
 `infra/main.local.bicepparam`, which is ignored by Git. Set `cloud` to `china`
 for `AzureChinaCloud` or `global` for `AzureCloud`. The CLI context, target
-subscription, and SPE tenant must match. [Prepare the Worker SSH public key](#generate-the-worker-ssh-public-key)
-in the deployment shell before running `what-if`.
+subscription, and SPE tenant must match. [Select the existing Automation account](#select-the-existing-automation-account)
+and [prepare the Worker SSH public key](#generate-the-worker-ssh-public-key) in
+the deployment shell before running `what-if`.
 Review `what-if` and apply incrementally. Do not use complete mode or update
 unrelated existing resources with the same deterministic names.
 
@@ -31,13 +32,15 @@ unrelated existing resources with the same deterministic names.
 | `cloud` | `china` (default) or `global`; must match the ARM cloud of the subscription |
 | `location` | Resource group location; choose a region that supports the required resources and SKUs |
 | `vnetAddressPrefix` | Required non-overlapping private IPv4 CIDR of `/24` or larger; four `/26` subnets cover the worker, private endpoints, Bastion, and Firewall |
+| `enforcePrivateEndpointNsg` | `true` by default in both clouds. Set `false` only for an approved compatibility exception in an isolated VNet. |
 | `bastionClientCidr` | Approved public client IP/CIDR for HTTPS to Bastion; replace the documentation-only address |
 | `workerSshPublicKey` | Public SSH key only; the example reads `SPE_WORKER_SSH_PUBLIC_KEY` |
 | `workerAdminUsername` | `speadmin` |
 | `workerVmSize` | `Standard_D2s_v5`; confirm regional availability |
 | `workerScratchSizeGiB` | Data disk (LUN 0), `32` to `32767` GiB; default `128`. Size for the largest temporary file plus retained local logs |
 | `workerExtraHttpsFqdns` | Optional approved HTTPS destinations, such as a package mirror |
-| `automationPrivateLink` | `true` in Global and `false` in China by default. Enable in China only after independently validating service and region support |
+| `automationAccountId` | Required full ARM resource ID of an existing Automation account in the target resource group and region; the example reads `SPE_AUTOMATION_ACCOUNT_ID` |
+| `automationPrivateLink` | `true` in Global and `false` in China by default. The existing account's public network access must be disabled when `true`, and enabled when `false`. Enable Private Link in China only after independently validating service and region support |
 | `automationPowerShellVersion` | `7.6` by default; confirm availability, especially in China. Use `7.4` where supported. `7.2` is retired and not recommended for new deployments |
 | `archiveRetentionDays` | Required archive immutability period in days, measured from each blob's creation |
 | `configureArchivePolicy` | `true` by default; set `false` for incremental redeployment once the existing policy is locked |
@@ -52,6 +55,37 @@ Pause jobs and follow the [Azure disk expansion procedure](https://learn.microso
 before increasing an existing disk. Grow the Ubuntu partition and filesystem
 as applicable; do not reformat the disk holding scratch files and logs.
 
+### Select the existing Automation account
+
+Use an approved Automation account in the same subscription, resource group,
+and region as the foundation. The template deploys the SPE Runbooks, Hybrid
+Worker group and related resources, but does not create or update the account
+itself. Use a dedicated account or verify that the existing `spe-*` resources
+are managed by this deployment before reuse.
+
+Copy the account's full resource ID (`/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.Automation/automationAccounts/<account-name>`).
+Set `SPE_AUTOMATION_ACCOUNT_ID` in the deployment shell. If reusing a local
+parameter file from an earlier version, add the following line:
+
+```bicep
+param automationAccountId = readEnvironmentVariable('SPE_AUTOMATION_ACCOUNT_ID')
+```
+
+In the correct Azure CLI cloud and subscription, check the account settings
+before deployment:
+
+```powershell
+$env:SPE_AUTOMATION_ACCOUNT_ID = Read-Host 'Paste the existing Automation account resource ID'
+az resource show --ids $env:SPE_AUTOMATION_ACCOUNT_ID --api-version 2023-11-01 `
+    --query '{region:location,state:properties.state,identity:identity.type,localAuthDisabled:properties.disableLocalAuth,publicNetworkAccess:properties.publicNetworkAccess}' `
+    --output json
+```
+
+Make sure local authentication is disabled, both managed identity types are
+off, and public network access matches the `automationPrivateLink` mode. If
+the settings do not match, have the account owner correct them or select
+another approved account. Keep the actual resource ID out of the repository.
+
 ### Troubleshoot foundation deployment
 
 - **Bastion subnet NSG.** Keep client HTTPS limited to the approved, routable
@@ -60,12 +94,20 @@ as applicable; do not reformat the disk holding scratch files and logs.
   including outbound `22` and `3389` to the `VirtualNetwork` service tag.
   The Worker still has no public IP and allows inbound SSH only from the
   Bastion subnet. Do not remove the NSG or open SSH to the internet.
-- **Automation account creation.** If `spe-automation` fails with
-  `Could not find the account`, inspect that nested deployment and check
-  that `Microsoft.Automation/automationAccounts` supports the chosen region
-  and API version in the selected subscription. The message alone does
-  not identify the cause. Do not enable local authentication or attach an
-  Automation identity to work around a creation failure.
+- **Private endpoint subnet.** If Azure returns
+  `PrivateEndpointCannotBeCreatedInSubnetThatHasNetworkPoliciesEnabled`,
+  review the [private endpoint network policy requirements](https://docs.azure.cn/en-us/private-link/disable-private-endpoint-network-policy).
+  With network security approval, add `param enforcePrivateEndpointNsg = false`
+  to the local parameters for the isolated Worker VNet, then rerun `what-if`.
+  This bypasses the subnet NSG for **all private endpoints in that subnet**,
+  even though the NSG remains attached. Do not use this exception in a
+  shared or peered VNet. Blob and Key Vault still require private connectivity
+  and authentication; their public network access remains disabled.
+- **Existing Automation account.** If `spe-automation` reports a missing
+  account or a configuration mismatch, verify the full ID, deployment
+  resource group and region, and [required account settings](#select-the-existing-automation-account).
+  The deployer needs read access to the account and write access to its
+  Runbooks and Hybrid Worker resources.
 
 An incremental deployment can leave successful resources in place after
 another resource fails. Review deployment operations and rerun `what-if`
@@ -215,8 +257,7 @@ recovery each use a separate app.
 
    After registration, you can proceed to the [Azure foundation deployment](../README.md#azure-foundation)
    without waiting for the remaining app setup. Complete consent and SPE
-   grants before running backup or restore, and store the credentials in the
-   corresponding private vaults once they are available.
+   grants and configure each app's credential before running backup or restore.
 
 2. **Grant administrator consent separately.** In the consuming tenant,
    open **Entra ID > App registrations > the app > API permissions** for
@@ -258,11 +299,13 @@ recovery each use a separate app.
    unconfirmed update before retrying. Grants can take up to an hour to
    propagate.
 
-4. **Create and store the worker credentials.** Use the cloud- and
-   role-matching Vault origins from the deployment outputs. Set `$backupVault`
-   and `$restoreVault` to those origins. Run from a host that can reach the
-   private vaults, with permission to add an Entra credential and set the
-   corresponding Key Vault secret.
+4. **Configure one credential per app.** For certificate authentication,
+   [generate the certificate directly on the Worker](#authenticate-with-a-worker-certificate)
+   and skip the commands below for that app. To use a client secret instead,
+   set `$backupVault` and `$restoreVault` to the cloud- and role-matching
+   private Vault origins from the deployment outputs. Run from a host that
+   can reach the private vaults, with permission to add an Entra credential
+   and set the corresponding Key Vault secret.
 
    ```powershell
    $backup = .\scripts\Initialize-SpeApplication.ps1 @appSetup -Role Backup `
@@ -282,6 +325,57 @@ recovery each use a separate app.
 Validate the requested grants and perform a low-risk backup and restore in
 an authorized test container in the selected cloud before enabling schedules.
 
+### Authenticate with a Worker certificate
+
+After the Hybrid Worker extension has created `hweautomation`, stage
+[New-SpeWorkerCertificate.sh](../scripts/New-SpeWorkerCertificate.sh) on the
+Ubuntu VM over the approved Bastion SSH connection. With OpenSSL installed,
+run it on the Worker once per app that will use a certificate:
+
+```bash
+sudo bash ./New-SpeWorkerCertificate.sh backup
+sudo bash ./New-SpeWorkerCertificate.sh restore
+```
+
+The script generates a separate self-signed RSA certificate for each run
+(3072-bit key, SHA-256 signature, 90 days by default). An optional second
+argument sets the validity to 1 to 365 days, subject to your Entra policy.
+The passwordless PEM bundle (certificate and private key) stays in a new
+directory under `/etc/spe-backup/certificates`, owned by `root` and
+readable by the `hweautomation` group. It is not a trusted root certificate:
+do not import it into the OS trust store or upload it to Azure Automation.
+
+The script also prints the path to the public-only DER `.cer`, its expiry,
+and SHA-256 fingerprint. To retrieve only that certificate, copy it to your
+Worker login user's home directory, then download it over the approved SSH
+connection:
+
+```bash
+read -r -p 'Public .cer path printed by the script: ' public_cer
+sudo openssl x509 -inform DER -in "$public_cer" -outform DER > "$HOME/$(basename -- "$public_cer")"
+```
+
+Give the SPE administrator **only the `.cer`**, and verify the fingerprint
+over an approved channel. An administrator with permission to modify the app
+registration uploads it in the SPE tenant under **Entra ID > App registrations
+> the matching backup or restore app > Certificates & secrets > Certificates**.
+Uploading a certificate does not grant Graph consent or SPE container-type
+permissions.
+
+In the corresponding `environment` in the private Worker configuration, keep
+`SPE_TENANT_ID` and the role's `SPE_*_CLIENT_ID`. Set
+`SPE_BACKUP_CERTIFICATE_PATH` or `SPE_RESTORE_CERTIFICATE_PATH` to the PEM path
+printed on the Worker, and remove that role's `SPE_*_SECRET_NAME`. The Worker
+does not need Key Vault to authenticate to SPE in this mode. Azure Blob
+access still uses the VM managed identity. Do not copy the PEM off the VM,
+place it in the publish directory, or commit either certificate file.
+
+Deploy the updated CLI and Worker scripts together. The Blob probe does not
+verify certificate authentication; run a backup or restore preview against an
+authorized test container using the matching app. To rotate, rerun the script,
+upload the new `.cer` alongside the old credential, switch the PEM path,
+and verify a test job before removing the old credential and PEM.
+
 ## Runtime environment
 
 Store runtime settings outside Git. For the Hybrid Worker, start with the
@@ -297,9 +391,10 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 | `SPE_LOG_DIR` | Existing absolute log directory outside Git; direct CLI runs default to `SpeBackup/logs` under the user's local application data |
 | `SPE_MI_CLIENT_ID` | User-assigned managed identity client ID; omit for system-assigned identity |
 | `SPE_TENANT_ID` | Entra tenant ID for the Graph app |
-| `SPE_VAULT_URL` | HTTPS origin ending in `.vault.azure.cn` (China) or `.vault.azure.net` (Global) |
-| `SPE_BACKUP_CLIENT_ID` / `SPE_BACKUP_SECRET_NAME` | Backup application ID and its Key Vault secret **name** |
-| `SPE_RESTORE_CLIENT_ID` / `SPE_RESTORE_SECRET_NAME` | Restore application ID and its Key Vault secret **name** |
+| `SPE_VAULT_URL` | Required for a Key Vault secret; HTTPS origin ending in `.vault.azure.cn` (China) or `.vault.azure.net` (Global) |
+| `SPE_BACKUP_CLIENT_ID` / `SPE_RESTORE_CLIENT_ID` | Backup and restore application IDs, respectively |
+| `SPE_BACKUP_CERTIFICATE_PATH` / `SPE_RESTORE_CERTIFICATE_PATH` | Absolute Worker path to the corresponding PEM bundle with private key; mutually exclusive with that role's secret name |
+| `SPE_BACKUP_SECRET_NAME` / `SPE_RESTORE_SECRET_NAME` | Key Vault secret **name** when that role uses a client secret instead |
 | `SPE_PROVISION_CLIENT_ID` / `SPE_PROVISION_SECRET_NAME` | Separate provisioning application ID and its Key Vault secret **name**, only for applied `create-target` |
 | `SPE_ACCESS_CLIENT_ID` / `SPE_ACCESS_SECRET_NAME` | Separate application ID and private Key Vault secret **name** for `restore-container-access` |
 | `SPE_SCRATCH_DIR` | Existing absolute path to worker-only encrypted scratch storage, outside Git |
@@ -349,7 +444,8 @@ lock is in the same `scratch` directory.
 5. In that directory, create `worker.local.json` outside Git. Set
    `backup.environment` and `restore.environment` from the corresponding
    `workers[].environment` outputs, including `SPE_LOG_CONTAINER`. Add
-   `SPE_TENANT_ID`, the role's `SPE_*_CLIENT_ID`, and its `SPE_*_SECRET_NAME`.
+   `SPE_TENANT_ID`, the role's `SPE_*_CLIENT_ID`, and either its
+   `SPE_*_CERTIFICATE_PATH` or `SPE_*_SECRET_NAME`.
    Set `backup.containers` to an array of existing source SPE IDs. Optionally
    set `backup.captureAccess` for the access audit,
    `backup.captureContainerProperties` for restorable container properties,
