@@ -27,10 +27,7 @@ root.SetAction((parse, ct) => RunAsync(async () =>
 {
     var configuration = SeedConfiguration.Read(parse.GetValue(configOption));
     var container = RequireContainer(parse.GetValue(containerOption) ?? configuration?.TargetContainer);
-    var columns = parse.GetValue(columnOption) is { Length: > 0 } selected ? selected : configuration?.Columns;
-    if (columns is null || columns.Length == 0 || columns.Any(name => !FileMetadataReport.IsColumnName(name)) ||
-        columns.Distinct(StringComparer.OrdinalIgnoreCase).Count() != columns.Length)
-        throw new ToolException("Specify distinct existing column internal names with --column or seed.columns.");
+    var columns = RequireColumnNames(parse.GetValue(columnOption) is { Length: > 0 } selected ? selected : configuration?.Columns);
 
     var manifest = ManifestPath(parse.GetValue(manifestOption) ?? configuration?.Manifest);
     var plan = SeedPlan.Create(Random.Shared);
@@ -52,6 +49,38 @@ root.SetAction((parse, ct) => RunAsync(async () =>
     var drive = await new AzureServices(cloud, readSetting).DriveAsync(http, container, "RESTORE", ct);
     var result = await new SeedRun(drive, drive, scratch).ApplyAsync(plan, container, columns, manifest, ct);
     Console.WriteLine(JsonSerializer.Serialize(result, Format.Json));
+    return 0;
+}, ct));
+
+var createColumns = new Command("create-columns", "Preview or create the missing test columns named in the Seed configuration.");
+var createColumnsConfigOption = ConfigOption(required: true);
+var createColumnsApplyOption = new Option<bool>("--apply") { Arity = ArgumentArity.Zero,
+    Description = "Create missing optional text columns without modifying existing columns or uploading files." };
+createColumns.Options.Add(createColumnsConfigOption);
+createColumns.Options.Add(createColumnsApplyOption);
+root.Subcommands.Add(createColumns);
+createColumns.SetAction((parse, ct) => RunAsync(async () =>
+{
+    var configuration = SeedConfiguration.Read(parse.GetValue(createColumnsConfigOption))
+        ?? throw new ToolException("create-columns requires --config.");
+    var container = RequireContainer(configuration.TargetContainer);
+    var columns = RequireColumnNames(configuration.Columns);
+    SeedColumns.ValidateCustomNames(columns);
+    if (!parse.GetValue(createColumnsApplyOption))
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            applied = false, targetContainer = container, columns, columnType = "text",
+            required = false, maxLength = SeedColumns.NewColumnMaxLength
+        }, Format.Json));
+        return 0;
+    }
+
+    var cloud = Cloud.ForSetting(configuration.GetSetting("SPE_CLOUD"));
+    using var http = GraphDrive.CreateHttpClient();
+    var drive = await new AzureServices(cloud, configuration.GetSetting).DriveAsync(http, container, "RESTORE", ct);
+    var (created, existing) = await SeedColumns.CreateMissingAsync(drive, columns, ct);
+    Console.WriteLine(JsonSerializer.Serialize(new { applied = true, targetContainer = container, created, existing }, Format.Json));
     return 0;
 }, ct));
 
@@ -102,7 +131,7 @@ cleanup.SetAction((parse, ct) => RunAsync(async () =>
 }, ct));
 return await root.Parse(args, new ParserConfiguration { ResponseFileTokenReplacer = null }).InvokeAsync();
 
-static Option<string> ConfigOption() => new("--config") { HelpName = "FILE",
+static Option<string> ConfigOption(bool required = false) => new("--config") { HelpName = "FILE", Required = required,
     Description = "An absolute path to a private Worker-style JSON file containing seed settings." };
 
 static Option<string> TargetContainerOption() => new("--target-container") { HelpName = "ID",
@@ -111,6 +140,14 @@ static Option<string> TargetContainerOption() => new("--target-container") { Hel
 static string RequireContainer(string? value) =>
     value is not null && Format.IsContainer(value)
         ? value : throw new ToolException("Select an authorized test container with --target-container or seed.targetContainer.");
+
+static string[] RequireColumnNames(string[]? columns)
+{
+    if (columns is null || columns.Length == 0 || columns.Any(name => !FileMetadataReport.IsColumnName(name)) ||
+        columns.Distinct(StringComparer.OrdinalIgnoreCase).Count() != columns.Length)
+        throw new ToolException("Specify distinct column internal names with --column or seed.columns.");
+    return columns;
+}
 
 static async Task<int> RunAsync(Func<Task<int>> action, CancellationToken ct)
 {
@@ -132,16 +169,16 @@ static async Task<int> RunAsync(Func<Task<int>> action, CancellationToken ct)
     }
     catch (HttpRequestException)
     {
-        return Fail("Could not confirm the Graph operation. Inspect the cleanup manifest and test container before retrying.");
+        return Fail("Could not confirm the Graph operation. Inspect the test container and any cleanup manifest before retrying.");
     }
     catch (OperationCanceledException) when (ct.IsCancellationRequested)
     {
-        Console.Error.WriteLine("Cancelled. Keep the cleanup manifest for any objects already created.");
+        Console.Error.WriteLine("Cancelled. Earlier operations may have applied. Check the test container and keep any cleanup manifest.");
         return 130;
     }
     catch (OperationCanceledException)
     {
-        return Fail("A service request timed out. Inspect the cleanup manifest and test container before retrying.");
+        return Fail("A service request timed out. Inspect the test container and any cleanup manifest before retrying.");
     }
     catch (IOException)
     {

@@ -13,12 +13,10 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
         SeedPlan plan, string container, string[] columns, string manifestPath, CancellationToken ct)
     {
         var definitions = await metadata.ReadColumnDefinitionsAsync(ct);
-        var longestTag = plan.Tag(ItemKind.Folder, 999);
+        var longestTag = SeedPlan.ColumnProbeTag(plan.RunId);
         foreach (var column in columns)
         {
-            if (!definitions.TryGetValue(column, out var definition) || !MetadataColumn.IsWritable(column, definition) ||
-                !MetadataColumn.IsPlainText(MetadataColumn.Field(definition, "text")) ||
-                !MetadataColumn.AcceptsText(MetadataColumn.Field(definition, "text"), longestTag))
+            if (!definitions.TryGetValue(column, out var definition) || !SeedColumns.SupportsTag(column, definition, longestTag))
                 throw new ToolException($"Column '{column}' must be an existing writable plain text column that accepts the test tag.");
         }
 

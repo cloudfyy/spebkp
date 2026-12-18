@@ -1,7 +1,7 @@
 # Deployment configuration and operations
 
 For the certificate-based setup and verification sequence across the PC
-and Worker VM, see the [backup walkthrough](certificate-backup-walkthrough.md).
+and Worker VM, see the [backup walkthrough](backup-setup-guide.md).
 
 Use the [README deployment commands](../README.md#deploy) after preparing
 the settings below. The templates do not create or modify SPE containers,
@@ -1069,7 +1069,8 @@ item fields. Keep the PEM on the Worker and use the Worker account to read it.
 
 Supply one or more **existing writable plain text columns** by internal
 name (use test columns that accept at least 64 characters). The tool
-checks them before creating anything.
+checks them before creating folders or files. If the columns do not exist,
+prepare them with [create missing test columns](#create-missing-test-columns).
 
 ### Use a private Seed configuration
 
@@ -1143,6 +1144,34 @@ the Graph item IDs of both folders and files. `intent` records retain
 attempted paths and file content hashes; a `tagged` record means the
 metadata was read back successfully. If a run fails, keep the manifest:
 an `intent` without `created` is not proof that no object was created.
+
+### Create missing test columns
+
+The `create-columns` command reads `seed.targetContainer` and
+`seed.columns` from the private configuration. It does not need a scratch
+directory or manifest and never creates files or folders.
+
+```bash
+# Offline preview of the requested column names and schema.
+./SpeSeed create-columns --config "$config"
+
+# After confirming the authorized test container, create missing columns.
+./SpeSeed create-columns --config "$config" --apply
+```
+
+Apply uses the configured `SPE_RESTORE_*` credentials. The application
+needs `FileStorageContainer.Selected` and the container-type permissions
+to read and create column definitions. The command creates only missing
+columns as optional single-line text (255 characters) with no default
+value. Existing compatible columns are reported and left unchanged. If
+an existing name has different casing or an incompatible definition,
+the command stops before making changes.
+
+An apply run reads back the new definitions, then reports `created` and
+`existing`. A service failure can leave columns created by earlier
+requests; review the reported error and rerun to create only those still
+missing. This does not fill metadata on existing files. Once the columns
+are ready, run the separate upload command.
 
 ### Clean up uploaded test files
 

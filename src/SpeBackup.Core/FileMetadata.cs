@@ -56,8 +56,11 @@ internal static class MetadataColumn
         "Name", "FileRef", "FileLeafRef", "FileDirRef", "FSObjType", "ContentType", "ContentTypeId", "ComplianceAssetId", "Description"
     };
 
+    public static bool IsCustomName(string name) =>
+        !name.StartsWith('_') && !SystemFields.Contains(name);
+
     public static bool IsWritable(string name, JsonElement definition) =>
-        !name.StartsWith('_') && !SystemFields.Contains(name) &&
+        IsCustomName(name) &&
         Field(definition, "readOnly").ValueKind == JsonValueKind.False &&
         Field(definition, "hidden").ValueKind != JsonValueKind.True;
 

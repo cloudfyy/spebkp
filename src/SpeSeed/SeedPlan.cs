@@ -51,6 +51,10 @@ internal sealed record SeedPlan(string RunId, IReadOnlyList<SeedFolder> Folders,
         return new SeedPlan(runId, folders, files);
     }
 
-    public string Tag(ItemKind kind, int index) =>
-        string.Create(CultureInfo.InvariantCulture, $"seed-{RunId}-{kind.ToString().ToLowerInvariant()}-{index:D3}");
+    public string Tag(ItemKind kind, int index) => FormatTag(RunId, kind, index);
+
+    public static string ColumnProbeTag(string runId) => FormatTag(runId, ItemKind.Folder, 999);
+
+    private static string FormatTag(string runId, ItemKind kind, int index) =>
+        string.Create(CultureInfo.InvariantCulture, $"seed-{runId}-{kind.ToString().ToLowerInvariant()}-{index:D3}");
 }

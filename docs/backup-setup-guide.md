@@ -1,6 +1,6 @@
 # SPE 证书备份：配置到验证
 
-这份手册以 **Azure 中国区、Windows 管理 PC、Ubuntu x64 Hybrid Worker** 为例。先用获准的测试 SPE 容器验证备份，再启用计划任务。本文只配置备份角色；还原应使用独立的应用、证书与 Worker 配置。
+这份手册以 **Azure 中国区、Windows 管理 PC、Ubuntu x64 Hybrid Worker** 为例。先用获准的测试 SPE 容器验证备份，再启用计划任务。本文配置备份角色，并提供可选的 Seed 测试数据步骤；还原应使用独立的应用、证书与 Worker 配置。
 
 | 在哪里 | 做什么 |
 |---|---|
@@ -134,11 +134,31 @@ $workerPem = Read-Host 'VM 上的 PEM 绝对路径'
 
 已有 `worker.local.json` 时，核对并复用，或生成到新的 `.local.json`。**有还原配置的 Worker，请合并新的 `backup` 段，保留 `restore` 段**，再上传最终配置。证书模式不要同时配置该角色的 `SPE_*_SECRET_NAME`。
 
-```powershell
-dotnet restore .\SpeBackup.slnx --locked-mode
-dotnet publish .\src\SpeBackup\SpeBackup.csproj -c Release -r linux-x64 --self-contained false `
-    --no-restore -o .\artifacts\spe-backup
+### 构建并发布 SpeBackup 和 SpeSeed
 
+在 Windows PC 的仓库根目录，用已安装 .NET 10 SDK 的 PowerShell 7 执行。脚本按锁文件还原依赖，构建 Release，再分别发布供 Ubuntu x64 使用的程序。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+
+dotnet restore .\SpeBackup.slnx --locked-mode
+dotnet build .\SpeBackup.slnx -c Release --no-restore -warnaserror
+
+dotnet publish .\src\SpeBackup\SpeBackup.csproj -c Release -r linux-x64 --self-contained false `
+    --no-restore -warnaserror -o .\artifacts\spe-backup
+dotnet publish .\src\SpeSeed\SpeSeed.csproj -c Release -r linux-x64 --self-contained false `
+    --no-restore -warnaserror -o .\artifacts\spe-seed
+```
+
+- `.\artifacts\spe-backup`：备份和还原工具 `SpeBackup`。
+- `.\artifacts\spe-seed`：测试数据上传和清理工具 `SpeSeed`。
+
+两个发布目录各自包含 `SpeBackup.Core.dll` 和其他依赖。部署时复制对应的整个目录，VM 需要 .NET 10 Runtime。备份 Worker 安装只使用备份包，Seed 按下方步骤单独上传。
+
+### 上传备份 Worker 安装文件
+
+```powershell
 $files = @(
     '.\artifacts\spe-backup'
     '.\worker.local.json'
@@ -153,6 +173,29 @@ scp -P 50022 -i $key -r @files $remote
 ```
 
 只传上述文件，不上传整个仓库、私钥或连接记录。`worker.local.json` 放在私有暂存目录里，不能放进发布子目录。
+
+### 单独上传 Seed 和私有配置（可选）
+
+按 [Seed 配置格式](./configuration.md#use-a-private-seed-configuration) 在 Windows PC 的仓库外保存私有 `seed.local.json`。同一 SPE 租户下可参考 Worker 配置的 Azure 云、SPE 消费租户和数据盘路径，但不要把备份应用、备份证书或备份容器自动当作上传目标。
+
+在文件的 `seed` 段补齐：
+
+- `targetContainer`：获准写入的测试 SPE 容器 ID。
+- `columns`：供 Seed 写入的纯文本列内部名称。可以填现有列，也可以用下方的 `create-columns` 命令创建缺失的测试列。
+- `environment.SPE_RESTORE_CLIENT_ID` 和 `environment.SPE_RESTORE_CERTIFICATE_PATH`：已授权的测试应用 ID 和 VM 上可由 `hweautomation` 读取的 PEM 绝对路径。测试应用须有读取列定义、上传文件和更新字段的权限。
+- `environment.SPE_SCRATCH_DIR` 和 `manifest`：挂载数据盘下的 `<dataDiskDirectory>/scratch/seed` 和该目录中尚不存在的 `.jsonl` 清单。每次上传使用新清单路径。
+
+在 Windows PC 复用同一个 Bastion 隧道、`$key` 和 `$remote`，分别上传完整发布目录和私有配置：
+
+```powershell
+$seedConfig = Join-Path $env:LOCALAPPDATA 'SpeSeed\seed.local.json'
+if (!(Test-Path -LiteralPath $seedConfig -PathType Leaf)) {
+    throw '未找到私有 Seed 配置，请检查本机保存路径。'
+}
+scp -P 50022 -i $key -r '.\artifacts\spe-seed' $seedConfig $remote
+```
+
+备份安装器不安装 Seed。Seed 包与私有配置在 VM 暂存目录中分开放置，不把配置或 PEM 放入发布目录，不传输私钥。
 
 ## 5. VM：确认暂存盘并安装 Worker
 
@@ -175,6 +218,54 @@ sudo ls -ld /var/lib/spe-backup/scratch /var/lib/spe-backup/logs
 ```
 
 安装器会按配置挂载已有文件系统，以 UUID 保留开机挂载，然后创建 `hweautomation` 拥有、权限 `700` 的 `scratch` 和 `logs`。不用提前创建它们；未挂载的非空目标目录会被拒绝，避免掩盖原文件。不要为了修权限把整个挂载根改成可写。
+
+### 在 VM 生成并上传 Seed 测试文件（可选）
+
+备份 Worker 安装完成后，在 VM 上执行以下首次安装步骤。它先确认数据盘已挂载，再为 Seed 准备独立的程序目录、私有配置和暂存目录，不会修改备份配置。若 Seed 配置已存在，先核对现有配置，不要覆盖。
+
+```bash
+(
+  set -euo pipefail
+  staging="$HOME/spe-worker-staging"
+  seed_group=$(id -gn hweautomation)
+  data_dir=$(sudo -u hweautomation /usr/bin/pwsh -NoLogo -NoProfile -NonInteractive \
+    -File /opt/spe-backup/Get-SpeWorkerDataDirectory.ps1 \
+    -ConfigurationPath /etc/spe-backup/worker.json)
+  if sudo test -e /etc/spe-seed/seed.local.json || sudo test -L /etc/spe-seed/seed.local.json; then
+    echo 'Seed 配置已存在，未覆盖。' >&2
+    exit 1
+  fi
+
+  chmod 600 "$staging/seed.local.json"
+  sudo install -d -o root -g "$seed_group" -m 0750 /opt/spe-seed /opt/spe-seed/app /etc/spe-seed
+  sudo cp -r --no-preserve=mode,ownership -- "$staging/spe-seed/." /opt/spe-seed/app/
+  sudo chmod -R u=rwX,go=rX /opt/spe-seed/app
+  sudo chmod 0755 /opt/spe-seed/app/SpeSeed
+  sudo install -d -o hweautomation -g "$seed_group" -m 0700 "$data_dir/scratch/seed"
+  sudo install -o root -g "$seed_group" -m 0640 -- "$staging/seed.local.json" /etc/spe-seed/seed.local.json
+)
+```
+
+如果测试容器还没有配置中的列，先以 `hweautomation` 运行 `create-columns`。第一条仅离线预览；确认目标和列名后才执行第二条。测试应用须有读取和创建容器列的权限。它只补建缺失的可选单行文本列，不修改已有列或文档，也不上传文件。
+
+```bash
+sudo -u hweautomation /opt/spe-seed/app/SpeSeed create-columns --config /etc/spe-seed/seed.local.json
+sudo -u hweautomation /opt/spe-seed/app/SpeSeed create-columns --config /etc/spe-seed/seed.local.json --apply
+```
+
+再离线预览上传，核对测试容器、列名和清单路径。预览不会连接 SPE，也不会创建清单：
+
+```bash
+sudo -u hweautomation /opt/spe-seed/app/SpeSeed --config /etc/spe-seed/seed.local.json
+```
+
+确认目标是获准的测试容器后，再显式加 `--apply`。程序会生成并上传 200 个测试文件，最大单文件 1 GiB，并为文件和目录写入选定列：
+
+```bash
+sudo -u hweautomation /opt/spe-seed/app/SpeSeed --config /etc/spe-seed/seed.local.json --apply
+```
+
+上传完成后再执行备份验证。保留私有 JSONL 清单，后续可按[清理步骤](./configuration.md#clean-up-uploaded-test-files)回收本次上传的文件。再次生成时先换一个清单路径，不能覆盖旧清单。
 
 ## 6. 本地和远程验证
 

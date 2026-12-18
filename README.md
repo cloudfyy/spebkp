@@ -16,7 +16,7 @@ whole directory; the worker runs `SpeBackup` directly and needs the .NET 10 runt
 ## Deploy
 
 For an end-to-end certificate-based backup setup, see the
-[Windows PC and Ubuntu Worker walkthrough](docs/certificate-backup-walkthrough.md).
+[Windows PC and Ubuntu Worker walkthrough](docs/backup-setup-guide.md).
 
 ### Azure foundation
 

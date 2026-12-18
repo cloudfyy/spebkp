@@ -318,6 +318,21 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return result;
     }
 
+    public async Task CreateOptionalTextColumnAsync(string name, int maximumLength, CancellationToken ct)
+    {
+        using var response = await SendGraphAsync(HttpMethod.Post, Endpoint($"{storage}/columns"), ct, () => JsonContent.Create(new
+        {
+            name,
+            hidden = false,
+            required = false,
+            text = new { allowMultipleLines = false, appendChangesToExistingText = false, maxLength = maximumLength }
+        }));
+        if (response.StatusCode != HttpStatusCode.Created)
+            throw new ToolException($"Could not create test column '{name}' (HTTP {(int)response.StatusCode}). Earlier columns may have been created.");
+        if (Text(await ReadObjectAsync(response, ct), "name") != name)
+            throw new ToolException($"Graph returned an unexpected internal name for '{name}'. Inspect the test container before retrying.");
+    }
+
     public async Task<FileMetadataReport> CaptureFileMetadataAsync(
         IReadOnlyCollection<Entry> files, int concurrency, CancellationToken ct)
     {

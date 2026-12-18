@@ -761,6 +761,97 @@ public sealed class GraphTests
     }
 
     [Fact]
+    public async Task Seed_column_provisioning_creates_only_missing_optional_text_columns_and_can_be_repeated()
+    {
+        const string existing = """{"value":[{"name":"FixtureTag","readOnly":false,"text":{"maxLength":80}}]}""";
+        const string complete = """
+            {"value":[{"name":"FixtureTag","readOnly":false,"text":{"maxLength":80}},
+            {"name":"FixtureLabel","readOnly":false,"required":false,"text":{"maxLength":255,"allowMultipleLines":false}}]}
+            """;
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json(existing);
+            },
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Post, request.Method);
+                Assert.NotNull(request.Content);
+                using var body = JsonDocument.Parse(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                var definition = body.RootElement;
+                Assert.Equal("FixtureLabel", definition.GetProperty("name").GetString());
+                Assert.False(definition.GetProperty("required").GetBoolean());
+                Assert.False(definition.GetProperty("hidden").GetBoolean());
+                Assert.False(definition.TryGetProperty("defaultValue", out _));
+                var text = definition.GetProperty("text");
+                Assert.False(text.GetProperty("allowMultipleLines").GetBoolean());
+                Assert.False(text.GetProperty("appendChangesToExistingText").GetBoolean());
+                Assert.Equal(255, text.GetProperty("maxLength").GetInt32());
+                return Json("""{"name":"FixtureLabel"}""", HttpStatusCode.Created);
+            },
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json(complete);
+            },
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json(complete);
+            });
+
+        var drive = Drive(client);
+        var first = await SeedColumns.CreateMissingAsync(drive, ["FixtureTag", "FixtureLabel"], default);
+        Assert.Equal("FixtureLabel", Assert.Single(first.Created));
+        Assert.Equal("FixtureTag", Assert.Single(first.Existing));
+
+        var second = await SeedColumns.CreateMissingAsync(drive, ["FixtureTag", "FixtureLabel"], default);
+        Assert.Empty(second.Created);
+        Assert.Equal(["FixtureTag", "FixtureLabel"], second.Existing);
+    }
+
+    [Theory]
+    [InlineData("FixtureTag", "not writable plain text")]
+    [InlineData("fixturetag", "different casing")]
+    public async Task Seed_column_provisioning_rejects_conflicts_before_creating_any_missing_columns(string actual, string reason)
+    {
+        using var client = Client(request =>
+        {
+            AssertGraph(request, MetadataColumnsPath);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Json($$$"""{"value":[{"name":"{{{actual}}}","readOnly":true,"text":{"maxLength":255}}]}""");
+        });
+
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            SeedColumns.CreateMissingAsync(Drive(client), ["FixtureLabel", "FixtureTag"], default));
+        Assert.Contains(reason, error.Message);
+        Assert.Contains("No columns were created", error.Message);
+    }
+
+    [Fact]
+    public async Task Seed_column_provisioning_requires_the_created_column_to_be_observable()
+    {
+        using var client = Client(
+            _ => Json("""{"value":[]}"""),
+            _ => Json("""{"name":"FixtureTag"}""", HttpStatusCode.Created),
+            request =>
+            {
+                AssertGraph(request, MetadataColumnsPath);
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json("""{"value":[]}""");
+            });
+
+        var error = await Assert.ThrowsAsync<ToolException>(() =>
+            SeedColumns.CreateMissingAsync(Drive(client), ["FixtureTag"], default));
+        Assert.Contains("Graph did not confirm 'FixtureTag'", error.Message);
+    }
+
+    [Fact]
     public async Task Folder_column_update_uses_the_list_item_fields_endpoint_and_its_etag()
     {
         using var client = Client(
