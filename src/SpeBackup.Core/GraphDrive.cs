@@ -507,14 +507,39 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return Property(Property(result, "settings"), "isItemVersioningEnabled").ValueKind == JsonValueKind.True;
     }
 
-    public async Task<TargetItem?> FindAsync(string parentId, string name, CancellationToken ct)
+    public Task<TargetItem?> FindAsync(string parentId, string name, CancellationToken ct) =>
+        FindTargetAsync($"{drive}/items/{Segment(parentId)}:/{Segment(name)}", ct);
+
+    private async Task<TargetItem?> FindTargetAsync(string itemPath, CancellationToken ct)
     {
-        var url = Endpoint($"{drive}/items/{Segment(parentId)}:/{Segment(name)}?$select=id,file,folder,size,eTag");
+        var url = Endpoint($"{itemPath}?$select=id,file,folder,size,eTag");
         using var response = await SendGraphAsync(HttpMethod.Get, url, ct);
         if (response.StatusCode == HttpStatusCode.NotFound)
             return null;
         Require(response, "inspect a target path", HttpStatusCode.OK);
         return ReadTarget(await ReadObjectAsync(response, ct));
+    }
+
+    public async Task<FileRecycleStatus> RecycleMatchingFileAsync(
+        string path, string itemId, long bytes, string sha256, CancellationToken ct)
+    {
+        var relativePath = string.Join("/", Format.SplitPath(path).Select(Segment));
+        var item = await FindTargetAsync($"{drive}/root:/{relativePath}", ct);
+        if (item is null)
+            return FileRecycleStatus.NotFound;
+        if (item.Kind != ItemKind.File || item.Id != itemId || item.Size != bytes ||
+            !EntityTagHeaderValue.TryParse(item.ETag, out var etag) || etag == EntityTagHeaderValue.Any || etag.IsWeak ||
+            await HashFileAsync(item.Id, ct) != sha256)
+            return FileRecycleStatus.VerificationFailed;
+
+        using var response = await SendGraphAsync(HttpMethod.Delete, Endpoint($"{drive}/items/{Segment(item.Id)}"),
+            ct, ifMatch: etag.ToString());
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return FileRecycleStatus.NotFound;
+        if (response.StatusCode == HttpStatusCode.PreconditionFailed)
+            return FileRecycleStatus.VerificationFailed;
+        Require(response, "recycle the confirmed target file", HttpStatusCode.NoContent);
+        return FileRecycleStatus.Recycled;
     }
 
     public async Task<TargetItem> CreateFolderAsync(string parentId, string name, CancellationToken ct)

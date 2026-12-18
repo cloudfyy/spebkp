@@ -5,55 +5,118 @@ using Azure.Identity;
 using SpeBackup;
 using SpeSeed;
 
-var containerOption = new Option<string>("--target-container") { Required = true, HelpName = "ID",
-    Description = "An authorized SPE test container ID beginning with b!." };
-var columnOption = new Option<string[]>("--column") { Required = true, HelpName = "NAME", Arity = ArgumentArity.OneOrMore,
+var containerOption = TargetContainerOption();
+var configOption = ConfigOption();
+var columnOption = new Option<string[]>("--column") { HelpName = "NAME", Arity = ArgumentArity.OneOrMore,
     Description = "An existing writable plain text column internal name. Repeat for additional columns." };
-var manifestOption = new Option<string>("--manifest") { Required = true, HelpName = "FILE",
+var manifestOption = new Option<string>("--manifest") { HelpName = "FILE",
     Description = "A new absolute .jsonl cleanup manifest path outside Git." };
 var applyOption = new Option<bool>("--apply") { Arity = ArgumentArity.Zero,
     Description = "Upload synthetic files to the explicitly selected test container." };
 var root = new RootCommand("""
     Generate 200 synthetic files with a tiered size distribution up to 1 GiB in a fresh directory tree.
     Preview is offline. Apply uses the authorized test application's SPE_RESTORE_* credentials.
-    Set SPE_CLOUD and SPE_SCRATCH_DIR. Nothing is deleted or overwritten in SPE.
+    Generation needs SPE_CLOUD and SPE_SCRATCH_DIR and does not delete or overwrite items.
     """);
 root.Options.Add(containerOption);
+root.Options.Add(configOption);
 root.Options.Add(columnOption);
 root.Options.Add(manifestOption);
 root.Options.Add(applyOption);
-root.SetAction(async (parse, ct) =>
+root.SetAction((parse, ct) => RunAsync(async () =>
+{
+    var configuration = SeedConfiguration.Read(parse.GetValue(configOption));
+    var container = RequireContainer(parse.GetValue(containerOption) ?? configuration?.TargetContainer);
+    var columns = parse.GetValue(columnOption) is { Length: > 0 } selected ? selected : configuration?.Columns;
+    if (columns is null || columns.Length == 0 || columns.Any(name => !FileMetadataReport.IsColumnName(name)) ||
+        columns.Distinct(StringComparer.OrdinalIgnoreCase).Count() != columns.Length)
+        throw new ToolException("Specify distinct existing column internal names with --column or seed.columns.");
+
+    var manifest = ManifestPath(parse.GetValue(manifestOption) ?? configuration?.Manifest);
+    var plan = SeedPlan.Create(Random.Shared);
+    if (!parse.GetValue(applyOption))
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            applied = false, targetContainer = container, files = plan.Files.Count,
+            directories = plan.Folders.Count, largestFileBytes = SeedPlan.GiB,
+            maximumTotalBytes = SeedPlan.MaximumTotalBytes, columns, manifest
+        }, Format.Json));
+        return 0;
+    }
+
+    Func<string, string?> readSetting = configuration is null ? Environment.GetEnvironmentVariable : configuration.GetSetting;
+    var cloud = Cloud.ForSetting(readSetting("SPE_CLOUD"));
+    var scratch = AzureServices.GetScratchDisk(readSetting);
+    using var http = GraphDrive.CreateHttpClient();
+    var drive = await new AzureServices(cloud, readSetting).DriveAsync(http, container, "RESTORE", ct);
+    var result = await new SeedRun(drive, drive, scratch).ApplyAsync(plan, container, columns, manifest, ct);
+    Console.WriteLine(JsonSerializer.Serialize(result, Format.Json));
+    return 0;
+}, ct));
+
+var cleanup = new Command("cleanup", "Preview or recycle the confirmed files from an existing seed manifest. Folders are kept.");
+var cleanupContainerOption = TargetContainerOption();
+var cleanupConfigOption = ConfigOption();
+var cleanupManifestOption = new Option<string>("--manifest") { HelpName = "FILE",
+    Description = "An existing absolute .jsonl seed manifest path outside Git." };
+var cleanupApplyOption = new Option<bool>("--apply") { Arity = ArgumentArity.Zero,
+    Description = "Verify and move matching seed files to the SPE recycle bin." };
+cleanup.Options.Add(cleanupContainerOption);
+cleanup.Options.Add(cleanupConfigOption);
+cleanup.Options.Add(cleanupManifestOption);
+cleanup.Options.Add(cleanupApplyOption);
+root.Subcommands.Add(cleanup);
+cleanup.SetAction((parse, ct) => RunAsync(async () =>
+{
+    var configuration = SeedConfiguration.Read(parse.GetValue(cleanupConfigOption));
+    var container = RequireContainer(parse.GetValue(cleanupContainerOption) ?? configuration?.TargetContainer);
+    var manifest = ManifestPath(parse.GetValue(cleanupManifestOption) ?? configuration?.Manifest, existing: true);
+    var plan = SeedCleanup.Read(manifest, container, ct);
+    if (!parse.GetValue(cleanupApplyOption))
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            applied = false, targetContainer = container, plan.RootFolder,
+            files = plan.Files.Select(file => file.Path), plan.Unconfirmed
+        }, Format.Json));
+        return 0;
+    }
+
+    SeedCleanupOutcome[] outcomes = [];
+    if (plan.Files.Length > 0)
+    {
+        Func<string, string?> readSetting = configuration is null ? Environment.GetEnvironmentVariable : configuration.GetSetting;
+        var cloud = Cloud.ForSetting(readSetting("SPE_CLOUD"));
+        using var http = GraphDrive.CreateHttpClient();
+        var drive = await new AzureServices(cloud, readSetting).DriveAsync(http, container, "RESTORE", ct);
+        outcomes = await plan.ApplyAsync(drive, ct);
+    }
+    Console.WriteLine(JsonSerializer.Serialize(new
+    {
+        applied = true, targetContainer = container, plan.RootFolder, outcomes, plan.Unconfirmed
+    }, Format.Json));
+    return plan.Unconfirmed.Length > 0 || outcomes.Any(file => file.Status == FileRecycleStatus.VerificationFailed)
+        ? Fail("Some files could not be verified and were not recycled. Review the cleanup report.")
+        : 0;
+}, ct));
+return await root.Parse(args, new ParserConfiguration { ResponseFileTokenReplacer = null }).InvokeAsync();
+
+static Option<string> ConfigOption() => new("--config") { HelpName = "FILE",
+    Description = "An absolute path to a private Worker-style JSON file containing seed settings." };
+
+static Option<string> TargetContainerOption() => new("--target-container") { HelpName = "ID",
+    Description = "An authorized SPE test container ID beginning with b!." };
+
+static string RequireContainer(string? value) =>
+    value is not null && Format.IsContainer(value)
+        ? value : throw new ToolException("Select an authorized test container with --target-container or seed.targetContainer.");
+
+static async Task<int> RunAsync(Func<Task<int>> action, CancellationToken ct)
 {
     try
     {
-        var container = parse.GetValue(containerOption);
-        if (container is null || !Format.IsContainer(container))
-            throw new ToolException("Select an authorized test container with --target-container.");
-        var columns = parse.GetValue(columnOption);
-        if (columns is null || columns.Length == 0 || columns.Any(name => !FileMetadataReport.IsColumnName(name)) ||
-            columns.Distinct(StringComparer.OrdinalIgnoreCase).Count() != columns.Length)
-            throw new ToolException("Specify distinct existing column internal names with --column.");
-
-        var manifest = ManifestPath(parse.GetValue(manifestOption));
-        var plan = SeedPlan.Create(Random.Shared);
-        if (!parse.GetValue(applyOption))
-        {
-            Console.WriteLine(JsonSerializer.Serialize(new
-            {
-                applied = false, targetContainer = container, files = plan.Files.Count,
-                directories = plan.Folders.Count, largestFileBytes = SeedPlan.GiB,
-                maximumTotalBytes = SeedPlan.MaximumTotalBytes, columns, manifest
-            }, Format.Json));
-            return 0;
-        }
-
-        var cloud = Cloud.ForSetting(Environment.GetEnvironmentVariable("SPE_CLOUD"));
-        var scratch = AzureServices.GetScratchDisk();
-        using var http = GraphDrive.CreateHttpClient();
-        var drive = await new AzureServices(cloud).DriveAsync(http, container, "RESTORE", ct);
-        var result = await new SeedRun(drive, drive, scratch).ApplyAsync(plan, container, columns, manifest, ct);
-        Console.WriteLine(JsonSerializer.Serialize(result, Format.Json));
-        return 0;
+        return await action();
     }
     catch (ToolException error)
     {
@@ -82,23 +145,29 @@ root.SetAction(async (parse, ct) =>
     }
     catch (IOException)
     {
-        return Fail("Local I/O failed. Check scratch space and the private cleanup manifest before retrying.");
+        return Fail("Local I/O failed. Check scratch space, the private configuration and cleanup manifest before retrying.");
     }
     catch (UnauthorizedAccessException)
     {
-        return Fail("Access denied. Check the scratch directory, credential file and private manifest path.");
+        return Fail("Access denied. Check the scratch directory, credentials, private configuration and cleanup manifest.");
     }
-});
-return await root.Parse(args, new ParserConfiguration { ResponseFileTokenReplacer = null }).InvokeAsync();
+}
 
-static string ManifestPath(string? path)
+static string ManifestPath(string? path, bool existing = false)
 {
-    if (path is null || !Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".jsonl", StringComparison.OrdinalIgnoreCase))
+    if (path is null)
+        throw new ToolException("Specify the cleanup manifest with --manifest or seed.manifest.");
+    if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".jsonl", StringComparison.OrdinalIgnoreCase))
         throw new ToolException("--manifest must be an absolute .jsonl file path outside Git.");
     var file = new FileInfo(path);
     var directory = AzureServices.ProtectedDirectory(file.DirectoryName
         ?? throw new ToolException("--manifest must name a file."), "--manifest");
-    if (!Directory.Exists(directory) || Path.Exists(file.FullName) || file.LinkTarget is not null)
+    if (existing)
+    {
+        if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new ToolException("--manifest must name an existing file and cannot be a symbolic link.");
+    }
+    else if (!Directory.Exists(directory) || Path.Exists(file.FullName) || file.LinkTarget is not null)
         throw new ToolException("--manifest must name a new file in an existing private directory.");
     return file.FullName;
 }

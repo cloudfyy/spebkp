@@ -31,9 +31,21 @@ internal sealed record Cloud(Uri Graph, Uri Authority, string StorageSuffix, str
             ? uri : throw new ToolException($"{setting} must be an HTTPS service origin in the selected cloud, without a path or SAS.");
 }
 
-internal sealed class AzureServices(Cloud cloud)
+internal sealed class AzureServices
 {
-    internal TokenCredential Identity { get; } = CreateIdentity();
+    private readonly Cloud cloud;
+    private readonly Func<string, string?> readSetting;
+
+    public AzureServices(Cloud cloud) : this(cloud, Environment.GetEnvironmentVariable) { }
+
+    public AzureServices(Cloud cloud, Func<string, string?> readSetting)
+    {
+        this.cloud = cloud;
+        this.readSetting = readSetting;
+        Identity = CreateIdentity(readSetting("SPE_MI_CLIENT_ID"));
+    }
+
+    internal TokenCredential Identity { get; }
 
     public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct) =>
         new(http, cloud, await GraphCredentialAsync(role, ct), container);
@@ -44,7 +56,7 @@ internal sealed class AzureServices(Cloud cloud)
     {
         var accessApp = Guid.Parse(GuidValue("SPE_ACCESS_CLIENT_ID"));
         foreach (var role in new[] { "BACKUP", "RESTORE", "PROVISION" })
-            if (Guid.TryParse(Environment.GetEnvironmentVariable($"SPE_{role}_CLIENT_ID"), out var other) && other == accessApp)
+            if (Guid.TryParse(readSetting($"SPE_{role}_CLIENT_ID"), out var other) && other == accessApp)
                 throw new ToolException("Use a separate SPE access recovery application for container grants.");
         return DriveAsync(http, container, "ACCESS", ct);
     }
@@ -64,10 +76,10 @@ internal sealed class AzureServices(Cloud cloud)
         {
             var certificateSetting = $"SPE_{role}_CERTIFICATE_PATH";
             var thumbprintSetting = $"SPE_{role}_CERTIFICATE_THUMBPRINT";
-            var thumbprint = Environment.GetEnvironmentVariable(thumbprintSetting);
-            if (Environment.GetEnvironmentVariable(certificateSetting) is not null)
+            var thumbprint = readSetting(thumbprintSetting);
+            if (readSetting(certificateSetting) is not null)
             {
-                if (Environment.GetEnvironmentVariable(secretSetting) is not null)
+                if (readSetting(secretSetting) is not null)
                     throw new ToolException($"Configure only one of {certificateSetting} and {secretSetting}.");
                 var path = WorkerCertificatePath(certificateSetting);
                 if (thumbprint is not null)
@@ -79,10 +91,10 @@ internal sealed class AzureServices(Cloud cloud)
                 throw new ToolException($"{thumbprintSetting} requires {certificateSetting}.");
         }
 
-        var secretName = Required(secretSetting);
+        var secretName = RequiredSetting(secretSetting);
         if (secretName.Length > 127 || !secretName.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
             throw new ToolException($"{secretSetting} is not a valid Key Vault secret name.");
-        var vaultUrl = Cloud.ServiceOrigin(Required("SPE_VAULT_URL"), cloud.VaultSuffix, "SPE_VAULT_URL");
+        var vaultUrl = Cloud.ServiceOrigin(RequiredSetting("SPE_VAULT_URL"), cloud.VaultSuffix, "SPE_VAULT_URL");
         var vault = new SecretClient(vaultUrl, Identity);
         var secret = (await vault.GetSecretAsync(secretName, cancellationToken: ct)).Value;
         if (string.IsNullOrEmpty(secret.Value))
@@ -93,9 +105,9 @@ internal sealed class AzureServices(Cloud cloud)
         });
     }
 
-    private static string WorkerCertificatePath(string setting)
+    private string WorkerCertificatePath(string setting)
     {
-        var path = Required(setting);
+        var path = RequiredSetting(setting);
         if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".pem", StringComparison.OrdinalIgnoreCase))
             throw new ToolException($"{setting} must be the absolute path to the Worker PEM certificate and private key.");
         var file = new FileInfo(path);
@@ -122,9 +134,11 @@ internal sealed class AzureServices(Cloud cloud)
         }
     }
 
-    public static ScratchDisk GetScratchDisk()
+    public static ScratchDisk GetScratchDisk() => GetScratchDisk(Environment.GetEnvironmentVariable);
+
+    public static ScratchDisk GetScratchDisk(Func<string, string?> readSetting)
     {
-        var fullPath = ProtectedDirectory(Required("SPE_SCRATCH_DIR"), "SPE_SCRATCH_DIR");
+        var fullPath = ProtectedDirectory(RequiredValue("SPE_SCRATCH_DIR", readSetting("SPE_SCRATCH_DIR")), "SPE_SCRATCH_DIR");
         if (!Directory.Exists(fullPath))
             throw new ToolException("SPE_SCRATCH_DIR must be an existing directory on protected storage.");
         return new ScratchDisk(fullPath);
@@ -144,16 +158,20 @@ internal sealed class AzureServices(Cloud cloud)
         return fullPath;
     }
 
-    private static TokenCredential CreateIdentity() =>
-        new ManagedIdentityCredential(Environment.GetEnvironmentVariable("SPE_MI_CLIENT_ID") is { } value
+    private static TokenCredential CreateIdentity(string? value) =>
+        new ManagedIdentityCredential(value is not null
             ? ManagedIdentityId.FromUserAssignedClientId(RequireGuid(value, "SPE_MI_CLIENT_ID"))
             : ManagedIdentityId.SystemAssigned);
 
     internal static string Required(string name) =>
-        Environment.GetEnvironmentVariable(name) is { } value && !string.IsNullOrWhiteSpace(value)
-            ? value.Trim() : throw new ToolException($"Set {name} in the runtime environment.");
+        RequiredValue(name, Environment.GetEnvironmentVariable(name));
 
-    private static string GuidValue(string name) => RequireGuid(Required(name), name);
+    private string RequiredSetting(string name) => RequiredValue(name, readSetting(name));
+
+    private static string RequiredValue(string name, string? value) =>
+        !string.IsNullOrWhiteSpace(value) ? value.Trim() : throw new ToolException($"Set {name} in the runtime settings.");
+
+    private string GuidValue(string name) => RequireGuid(RequiredSetting(name), name);
 
     private static string RequireGuid(string value, string name) =>
         Guid.TryParseExact(value, "D", out var guid) && guid != Guid.Empty

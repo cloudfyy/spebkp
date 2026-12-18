@@ -39,6 +39,7 @@ internal interface ISourceDrive
 internal sealed record AccessAudit(JsonElement Container, IReadOnlyList<JsonElement> Permissions);
 
 internal sealed record TargetItem(string Id, ItemKind Kind, long Size, string? ETag);
+internal enum FileRecycleStatus { Recycled, NotFound, VerificationFailed }
 
 internal sealed class UploadSessionState(string url, bool commitAttempted = false)
 {

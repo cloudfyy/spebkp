@@ -13,6 +13,53 @@ public sealed class SeedDataTests : IDisposable
     public void Dispose() => work.Delete(recursive: true);
 
     [Fact]
+    public void Worker_style_configuration_uses_only_seed_runtime_settings()
+    {
+        var tenant = Guid.NewGuid();
+        var path = Path.Combine(work.FullName, "worker.local.json");
+        var manifest = Path.Combine(work.FullName, "cleanup.jsonl");
+        File.WriteAllText(path, JsonSerializer.Serialize(new
+        {
+            backup = new { environment = new Dictionary<string, string> { ["SPE_MI_CLIENT_ID"] = "unused-backup-value" } },
+            seed = new
+            {
+                targetContainer = "b!fixture",
+                columns = new[] { "FixtureTag" },
+                manifest,
+                environment = new Dictionary<string, string>
+                {
+                    ["SPE_CLOUD"] = "global",
+                    ["SPE_TENANT_ID"] = tenant.ToString("D"),
+                    ["SPE_SCRATCH_DIR"] = work.FullName
+                }
+            }
+        }, Format.Json));
+
+        var settings = Assert.IsType<SeedConfiguration>(SeedConfiguration.Read(path));
+        Assert.Equal("b!fixture", settings.TargetContainer);
+        Assert.Equal("FixtureTag", Assert.Single(Assert.IsType<string[]>(settings.Columns)));
+        Assert.Equal(manifest, settings.Manifest);
+        var services = new AzureServices(Cloud.ForSetting(settings.GetSetting("SPE_CLOUD")), settings.GetSetting);
+        Assert.Equal(tenant, services.TenantId);
+        var scratch = AzureServices.GetScratchDisk(settings.GetSetting);
+        Assert.Equal(Path.Combine(work.FullName, "seed-config-fixture"), scratch.PrepareWorkspace("seed-config-fixture"));
+    }
+
+    [Theory]
+    [InlineData("{}", "must contain a seed configuration object")]
+    [InlineData("{\"seed\":{\"targetContainer\":\"b!fixture\"}}", "must contain a seed.environment object")]
+    [InlineData("{\"seed\":{\"environment\":{},\"apply\":true}}", "--apply is a command-line switch only")]
+    [InlineData("{\"seed\":{\"environment\":{\"PATH\":\"fixture\"}}}", "only supported Seed setting names")]
+    public void Seed_configuration_rejects_missing_sections_and_unsupported_settings(string json, string message)
+    {
+        var path = Path.Combine(work.FullName, "seed.local.json");
+        File.WriteAllText(path, json);
+
+        var error = Assert.Throws<ToolException>(() => SeedConfiguration.Read(path));
+        Assert.Contains(message, error.Message);
+    }
+
+    [Fact]
     public void Tiered_plan_covers_200_unique_paths_and_a_1_GiB_file_without_exceeding_2_GiB()
     {
         var plan = SeedPlan.Create(new Random(25));
@@ -74,20 +121,71 @@ public sealed class SeedDataTests : IDisposable
     public async Task Partial_run_retains_uploaded_file_id_when_metadata_fails()
     {
         var service = new TestTarget { FailFileMetadata = true };
+        var plan = SmallPlan();
         var manifest = Path.Combine(work.FullName, "cleanup.jsonl");
         await Assert.ThrowsAsync<ToolException>(() => new SeedRun(service, service, new ScratchDisk(work.FullName))
-            .ApplyAsync(SmallPlan(), "b!fixture", ["FixtureTag"], manifest, default));
+            .ApplyAsync(plan, "b!fixture", ["FixtureTag"], manifest, default));
 
         var entries = ReadManifest(manifest);
         Assert.DoesNotContain(entries, entry => Text(entry, "phase") == "complete");
         var created = Assert.Single(entries, entry => Text(entry, "phase") == "created" && Text(entry, "kind") == "file");
         Assert.Contains(Text(created, "itemId"), service.Items.Keys);
         Assert.Empty(Directory.GetFiles(work.FullName, "payload.bin", SearchOption.AllDirectories));
+
+        var cleanup = SeedCleanup.Read(manifest, "b!fixture", default);
+        var file = Assert.Single(cleanup.Files);
+        Assert.Equal(Text(created, "itemId"), file.ItemId);
+        Assert.Equal(plan.Files[0].Path, file.Path);
+        Assert.Equal(Format.Hash(SHA256.HashData(service.Uploaded)), file.Sha256);
+        Assert.Empty(cleanup.Unconfirmed);
     }
 
-    private static SeedPlan SmallPlan() =>
-        new(Format.NewId(), [new("spe-seed-fixture", null), new("nested", "spe-seed-fixture")],
-            [new("sample.bin", "spe-seed-fixture/nested", 32768)]);
+    [Fact]
+    public async Task Cleanup_leaves_unconfirmed_uploads_for_manual_review_and_requires_the_same_container()
+    {
+        var service = new TestTarget { LoseUploadResponse = true };
+        var plan = SmallPlan();
+        var manifest = Path.Combine(work.FullName, "cleanup.jsonl");
+        await Assert.ThrowsAsync<HttpRequestException>(() => new SeedRun(service, service, new ScratchDisk(work.FullName))
+            .ApplyAsync(plan, "b!fixture", ["FixtureTag"], manifest, default));
+
+        Assert.Contains(service.Items.Values, item => item.Kind == ItemKind.File);
+        var cleanup = SeedCleanup.Read(manifest, "b!fixture", default);
+        Assert.Empty(cleanup.Files);
+        Assert.Equal(plan.Files[0].Path, Assert.Single(cleanup.Unconfirmed));
+        var error = Assert.Throws<ToolException>(() => SeedCleanup.Read(manifest, "b!different", default));
+        Assert.Contains("--target-container must match", error.Message);
+    }
+
+    [Theory]
+    [InlineData("intent", false)]
+    [InlineData("created", true)]
+    public void Cleanup_rejects_out_of_scope_paths_and_created_files_without_intent(string phase, bool inSeedFolder)
+    {
+        var plan = SmallPlan();
+        var manifest = Path.Combine(work.FullName, "cleanup.jsonl");
+        File.WriteAllLines(manifest,
+        [
+            JsonSerializer.Serialize(new
+            {
+                phase = "plan", schema = 1, plan.RunId, targetContainer = "b!fixture", rootFolder = plan.Folders[0].Path
+            }, Format.Json),
+            JsonSerializer.Serialize(new
+            {
+                phase, kind = "file", path = inSeedFolder ? plan.Files[0].Path : "unrelated/sample.bin",
+                parentId = "test-folder", itemId = "test-file", bytes = 32768, sha256 = new string('a', 64)
+            }, Format.Json)
+        ]);
+        var error = Assert.Throws<ToolException>(() => SeedCleanup.Read(manifest, "b!fixture", default));
+        Assert.Contains("manifest at line 2", error.Message);
+    }
+
+    private static SeedPlan SmallPlan()
+    {
+        var runId = Format.NewId();
+        var root = $"spe-seed-{runId}";
+        return new SeedPlan(runId, [new(root, null), new("nested", root)], [new("sample.bin", $"{root}/nested", 32768)]);
+    }
 
     private static JsonElement[] ReadManifest(string manifest) =>
         File.ReadLines(manifest).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
@@ -101,6 +199,7 @@ public sealed class SeedDataTests : IDisposable
         public readonly Dictionary<string, Dictionary<string, JsonElement>> Fields = new();
         public byte[] Uploaded = [];
         public bool FailFileMetadata { get; init; }
+        public bool LoseUploadResponse { get; init; }
 
         public Task<string> RootIdAsync(CancellationToken ct) => Task.FromResult("drive-root");
 
@@ -118,7 +217,10 @@ public sealed class SeedDataTests : IDisposable
             using var uploaded = new MemoryStream();
             await content.CopyToAsync(uploaded, ct);
             Uploaded = uploaded.ToArray();
-            return Add(ItemKind.File, Uploaded.Length);
+            var item = Add(ItemKind.File, Uploaded.Length);
+            if (LoseUploadResponse)
+                throw new HttpRequestException("Synthetic upload response was lost.");
+            return item;
         }
 
         public Task<Dictionary<string, JsonElement>> ReadColumnDefinitionsAsync(CancellationToken ct) =>

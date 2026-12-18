@@ -1043,8 +1043,8 @@ the bounded retry policies of their Azure SDKs.
 `SpeSeed` is a separate executable. It uses the same
 [SPE class library](../src/SpeBackup.Core/) as the backup and restore tool
 for authentication, Graph paging and retry handling, upload sessions, and
-conditional item metadata updates. It does not create containers or
-columns, overwrite existing items, delete anything, or write backups.
+conditional item metadata updates. Generating data does not create containers
+or columns, overwrite or delete existing items, or write backups.
 
 Publish it separately from the backup application:
 
@@ -1067,11 +1067,54 @@ The tool reads the existing `SPE_RESTORE_*` credential settings, not
 permissions to read the column definitions, upload content, and update
 item fields. Keep the PEM on the Worker and use the Worker account to read it.
 
-Set `SPE_SCRATCH_DIR` to an existing protected scratch directory. Supply
-one or more **existing writable plain text columns** by internal name
-(use test columns that accept at least 64 characters). The tool checks
-them before creating anything. Replace the sample column names below.
-Set the target container ID privately:
+Supply one or more **existing writable plain text columns** by internal
+name (use test columns that accept at least 64 characters). The tool
+checks them before creating anything.
+
+### Use a private Seed configuration
+
+Save a file such as `seed.local.json` outside Git and restrict its access
+to the account running Seed. Like the backup Worker configuration, it
+groups connection settings in a role's `environment` object. Seed reads
+only `seed`, so it can also be added alongside `backup` and `restore` in
+a private Worker JSON. Replace the sample values with your test settings.
+
+```json
+{
+  "seed": {
+    "environment": {
+      "SPE_CLOUD": "china",
+      "SPE_TENANT_ID": "<test-tenant-guid>",
+      "SPE_RESTORE_CLIENT_ID": "<test-application-guid>",
+      "SPE_RESTORE_CERTIFICATE_PATH": "/etc/spe-seed/test-certificate.pem",
+      "SPE_SCRATCH_DIR": "/var/lib/spe-seed/scratch"
+    },
+    "targetContainer": "b!fixture",
+    "columns": ["FixtureTag", "FixtureLabel"],
+    "manifest": "/var/lib/spe-seed/scratch/seed-fixture.local.jsonl"
+  }
+}
+```
+
+Use an existing protected scratch directory and choose a new manifest
+path for each upload. For Key Vault authentication, set `SPE_VAULT_URL`,
+`SPE_MI_CLIENT_ID` if using a user-assigned identity, and
+`SPE_RESTORE_SECRET_NAME` instead of the certificate settings. Store
+references only, not client secrets or certificate contents.
+
+```bash
+config="$HOME/.config/spe-seed/seed.local.json"
+./SpeSeed --config "$config"          # Offline preview
+./SpeSeed --config "$config" --apply  # Upload only after reviewing the preview
+```
+
+`--target-container`, `--column`, and `--manifest` override their file
+values. When using `--config`, `seed.environment` is used as a whole; it
+does not inherit missing settings from the process or other Worker roles.
+The configuration cannot enable `--apply`.
+
+Without `--config`, set the same environment variables on the Worker and
+pass the job inputs on the command line:
 
 ```bash
 read -r -p 'Authorized test SPE container ID: ' target
@@ -1100,8 +1143,37 @@ the Graph item IDs of both folders and files. `intent` records retain
 attempted paths and file content hashes; a `tagged` record means the
 metadata was read back successfully. If a run fails, keep the manifest:
 an `intent` without `created` is not proof that no object was created.
-Inspect those paths in the named test container before cleanup. The tool
-never deletes SPE data.
+
+### Clean up uploaded test files
+
+After the upload has finished or stopped, use the same test container ID
+and its existing manifest. Cleanup does not modify the manifest or remove
+folders, even when they become empty.
+
+```bash
+# With a configuration file, use the same file and manifest path as the upload.
+./SpeSeed cleanup --config "$config"
+./SpeSeed cleanup --config "$config" --apply
+
+# Offline preview; shows confirmed file paths and unconfirmed attempts.
+./SpeSeed cleanup --target-container "$target" --manifest "$manifest"
+
+# After reviewing the preview, move matching test files to the SPE recycle bin.
+./SpeSeed cleanup --target-container "$target" --manifest "$manifest" --apply
+```
+
+Apply uses the same `SPE_RESTORE_*` credentials. The test application must
+have permission to read and delete files in that container. Cleanup only
+acts on file records with both `intent` and `created` entries. It checks
+the current path, item ID, and size, streams the file to verify its saved
+SHA-256 without writing it to scratch, and uses `If-Match` to guard the
+delete. It never permanently deletes anything.
+
+The report distinguishes recycled files, files not found, and files that
+failed verification. A rerun skips files that are no longer at their
+recorded paths. Intent-only files and files that fail verification are
+left untouched; apply returns a nonzero exit code if any remain. Inspect
+those paths in the test container rather than deleting by name alone.
 
 ## Run logs
 

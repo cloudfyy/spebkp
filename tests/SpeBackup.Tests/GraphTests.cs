@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using Azure.Core;
 using SpeBackup;
+using SpeSeed;
 using Xunit;
 
 namespace SpeBackup.Tests;
@@ -784,6 +785,80 @@ public sealed class GraphTests
         var folder = await drive.ReadItemFieldsAsync("testFolder", ItemKind.Folder, default);
         await drive.PatchItemFieldsAsync(folder.Item.Id, folder.RequireConditionalETag(),
             new Dictionary<string, JsonElement> { ["FixtureTag"] = JsonSerializer.SerializeToElement("seed-tag") }, default);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NoContent)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.PreconditionFailed)]
+    public async Task Seed_cleanup_recycles_only_the_verified_file_with_its_etag(HttpStatusCode deleteStatus)
+    {
+        var root = $"spe-seed-{Format.NewId()}";
+        var path = $"{root}/nested/sample.bin";
+        var hash = Format.Hash(SHA256.HashData("seed"u8));
+        var plan = new SeedCleanup("b!fixture", root, [new(path, "test-file", 4, hash)], [$"{root}/unconfirmed.bin"]);
+        var deleteSent = false;
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/root");
+                return Json("""{"id":"test-root"}""");
+            },
+            request =>
+            {
+                AssertGraph(request, $"/v1.0/drives/b%21fixture/root:/{path}");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return Json("""{"id":"test-file","file":{},"size":4,"eTag":"\"before-hash\""}""");
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/test-file/content");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("seed") };
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/test-file");
+                Assert.Equal(HttpMethod.Delete, request.Method);
+                Assert.Equal("\"before-hash\"", Assert.Single(request.Headers.IfMatch).ToString());
+                deleteSent = true;
+                return new HttpResponseMessage(deleteStatus);
+            });
+
+        var outcome = Assert.Single(await plan.ApplyAsync(Drive(client), default));
+        Assert.True(deleteSent);
+        Assert.Equal(path, outcome.Path);
+        Assert.Equal(deleteStatus switch
+        {
+            HttpStatusCode.NoContent => FileRecycleStatus.Recycled,
+            HttpStatusCode.NotFound => FileRecycleStatus.NotFound,
+            _ => FileRecycleStatus.VerificationFailed
+        }, outcome.Status);
+    }
+
+    [Theory]
+    [InlineData("replacement-file")]
+    [InlineData("test-file")]
+    public async Task Seed_cleanup_leaves_replaced_or_edited_files_untouched(string observedId)
+    {
+        var path = $"spe-seed-{Format.NewId()}/nested/sample.bin";
+        var calls = new List<Func<HttpRequestMessage, HttpResponseMessage>>
+        {
+            request =>
+            {
+                AssertGraph(request, $"/v1.0/drives/b%21fixture/root:/{path}");
+                return Json($$"""{"id":"{{observedId}}","file":{},"size":4,"eTag":"\"before-hash\""}""");
+            }
+        };
+        if (observedId == "test-file")
+            calls.Add(request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/test-file/content");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("edit") };
+            });
+        using var client = Client([.. calls]);
+        var outcome = await Drive(client).RecycleMatchingFileAsync(path, "test-file", 4, Format.Hash(SHA256.HashData("seed"u8)), default);
+        Assert.Equal(FileRecycleStatus.VerificationFailed, outcome);
     }
 
     [Theory]

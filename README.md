@@ -118,4 +118,7 @@ az deployment group create --resource-group $resourceGroup --mode Incremental --
 [SpeBackup.Core](src/SpeBackup.Core/) for Graph authentication, file uploads,
 and metadata handling. See
 [generate SPE test data](docs/configuration.md#generate-spe-test-data) for
-the 200-file plan, existing column requirements, and cleanup manifest.
+the 200-file plan and existing column requirements. Use a
+[private Seed configuration](docs/configuration.md#use-a-private-seed-configuration)
+and keep the manifest to
+[clean up uploaded test files](docs/configuration.md#clean-up-uploaded-test-files).
