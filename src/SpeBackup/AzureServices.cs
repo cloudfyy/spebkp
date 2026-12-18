@@ -1,5 +1,7 @@
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Azure;
 using Azure.Core;
 using Azure.Identity;
@@ -83,13 +85,23 @@ internal sealed class AzureServices(Cloud cloud)
         var tenant = GuidValue("SPE_TENANT_ID");
         var app = GuidValue($"SPE_{role}_CLIENT_ID");
         var secretSetting = $"SPE_{role}_SECRET_NAME";
-        var certificateSetting = $"SPE_{role}_CERTIFICATE_PATH";
-        if (role is ("BACKUP" or "RESTORE") && Environment.GetEnvironmentVariable(certificateSetting) is not null)
+        if (role is "BACKUP" or "RESTORE")
         {
-            if (Environment.GetEnvironmentVariable(secretSetting) is not null)
-                throw new ToolException($"Configure only one of {certificateSetting} and {secretSetting}.");
-            return new ClientCertificateCredential(tenant, app, WorkerCertificatePath(certificateSetting),
-                new ClientCertificateCredentialOptions { AuthorityHost = cloud.Authority });
+            var certificateSetting = $"SPE_{role}_CERTIFICATE_PATH";
+            var thumbprintSetting = $"SPE_{role}_CERTIFICATE_THUMBPRINT";
+            var thumbprint = Environment.GetEnvironmentVariable(thumbprintSetting);
+            if (Environment.GetEnvironmentVariable(certificateSetting) is not null)
+            {
+                if (Environment.GetEnvironmentVariable(secretSetting) is not null)
+                    throw new ToolException($"Configure only one of {certificateSetting} and {secretSetting}.");
+                var path = WorkerCertificatePath(certificateSetting);
+                if (thumbprint is not null)
+                    ValidateCertificateThumbprint(path, thumbprintSetting, thumbprint);
+                return new ClientCertificateCredential(tenant, app, path,
+                    new ClientCertificateCredentialOptions { AuthorityHost = cloud.Authority });
+            }
+            if (thumbprint is not null)
+                throw new ToolException($"{thumbprintSetting} requires {certificateSetting}.");
         }
 
         var secretName = Required(secretSetting);
@@ -116,6 +128,23 @@ internal sealed class AzureServices(Cloud cloud)
         if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new ToolException($"{setting} must identify an existing PEM file and cannot be a symbolic link.");
         return file.FullName;
+    }
+
+    private static void ValidateCertificateThumbprint(string path, string setting, string thumbprint)
+    {
+        var expected = string.Concat(thumbprint.Where(c => c != ':' && !char.IsWhiteSpace(c)));
+        if (expected.Length != 40 || !expected.All(Uri.IsHexDigit))
+            throw new ToolException($"{setting} must be a SHA-1 certificate thumbprint (40 hexadecimal digits).");
+        try
+        {
+            using var certificate = X509CertificateLoader.LoadCertificateFromFile(path);
+            if (!certificate.Thumbprint.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                throw new ToolException($"The Worker PEM certificate does not match {setting}.");
+        }
+        catch (Exception error) when (error is CryptographicException or IOException or UnauthorizedAccessException)
+        {
+            throw new ToolException($"Could not read the certificate in the Worker PEM to verify {setting}.");
+        }
     }
 
     public static ScratchDisk GetScratchDisk()

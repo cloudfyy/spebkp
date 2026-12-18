@@ -14,6 +14,8 @@ if ($operation -ceq 'Restore' -and $Mode -ceq 'apply') {
     $workerOptions += '-Apply'
 } elseif ($operation -ceq 'Hourly' -and $Mode -ceq 'probe') {
     $operation = 'Probe'
+} elseif ($operation -ceq 'Hourly' -and $Mode -ceq 'verify') {
+    $operation = 'Verify'
 } elseif ($Mode -cne '') {
     throw 'Unsupported runbook mode. No SPE operation was started.'
 }

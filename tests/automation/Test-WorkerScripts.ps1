@@ -8,6 +8,8 @@ $app = Join-Path $fixture 'SpeBackupFixture.ps1'
 $legacyDll = Join-Path $fixture 'SpeBackup.dll'
 $config = Join-Path $fixture 'worker.json'
 $restore = Join-Path $fixture 'restore.json'
+$generatedConfig = Join-Path $fixture 'worker.local.json'
+$publicCer = Join-Path $fixture 'test.cer'
 $fixtureState = @{ calls = [Collections.Generic.List[object]]::new(); points = @(); mounted = $true }
 
 function /usr/bin/realpath {
@@ -29,6 +31,7 @@ function Invoke-FakeSpeBackup {
         TransferConcurrency = $env:SPE_TRANSFER_CONCURRENCY
         TransferBudget = $env:SPE_TRANSFER_MAX_BYTES
         BackupCertificate = $env:SPE_BACKUP_CERTIFICATE_PATH
+        BackupThumbprint = $env:SPE_BACKUP_CERTIFICATE_THUMBPRINT
         BackupSecret = $env:SPE_BACKUP_SECRET_NAME
         Vault = $env:SPE_VAULT_URL
     })
@@ -48,6 +51,63 @@ function Assert-Test([bool] $pass, [string] $message) {
 }
 
 try {
+    $rsa = [Security.Cryptography.RSA]::Create(2048)
+    try {
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=spe-worker-config-test', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256,
+            [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+        try {
+            [IO.File]::WriteAllBytes($publicCer, $certificate.RawData)
+            $thumbprint = $certificate.Thumbprint
+        } finally { $certificate.Dispose() }
+    } finally { $rsa.Dispose() }
+
+    $identity = [guid]::NewGuid().ToString('D')
+    $configParams = @{
+        DeploymentOutputs = @{
+            workers = @{ value = @(
+                @{ role = 'restore'; environment = @{ SPE_MI_CLIENT_ID = [guid]::NewGuid().ToString('D') } }
+                @{ role = 'backup'; environment = @{
+                    SPE_CLOUD = 'china'
+                    SPE_BLOB_URL = 'https://storage.' + 'blob.core.chinacloudapi.cn/'
+                    SPE_STATE_CONTAINER = 'spe-state'
+                    SPE_ARCHIVE_CONTAINER = 'spe-archive'
+                    SPE_LOG_CONTAINER = 'spe-logs'
+                    SPE_MI_CLIENT_ID = $identity
+                    SPE_VAULT_URL = 'https://vault.example.invalid'
+                } }
+            ) }
+        }
+        SpeTenantId = [guid]::NewGuid()
+        BackupApplicationId = [guid]::NewGuid()
+        ContainerId = @('b!source', 'b!second')
+        WorkerCertificatePath = '/etc/spe-backup/certificates/spe-backup.example/spe-backup.pem'
+        PublicCertificatePath = $publicCer
+        OutputPath = $generatedConfig
+    }
+    $generator = Join-Path $scripts 'New-SpeBackupWorkerConfig.ps1'
+    & $generator @configParams | Out-Null
+    $savedConfig = Get-Content -Raw -LiteralPath $generatedConfig | ConvertFrom-Json -AsHashtable
+    $savedEnvironment = $savedConfig.backup.environment
+    Assert-Test ($savedConfig.dataDiskDirectory -ceq '/var/lib/spe-backup' -and !$savedConfig.Contains('restore') -and
+        ($savedConfig.backup.containers -join ',') -ceq 'b!source,b!second' -and $savedEnvironment.SPE_MI_CLIENT_ID -ceq $identity -and
+        $savedEnvironment.SPE_BACKUP_CLIENT_ID -ceq $configParams.BackupApplicationId.ToString('D') -and
+        $savedEnvironment.SPE_TENANT_ID -ceq $configParams.SpeTenantId.ToString('D') -and
+        $savedEnvironment.SPE_BACKUP_CERTIFICATE_PATH -ceq $configParams.WorkerCertificatePath -and
+        $savedEnvironment.SPE_BACKUP_CERTIFICATE_THUMBPRINT -ceq $thumbprint -and
+        !$savedEnvironment.Contains('SPE_VAULT_URL') -and !$savedEnvironment.Contains('SPE_BACKUP_SECRET_NAME')) `
+        'Certificate configuration did not select the deployed backup environment and public certificate.'
+    $before = Get-Content -Raw -LiteralPath $generatedConfig
+    $configParams.ContainerId = @('b!different')
+    $refused = $false
+    try { & $generator @configParams | Out-Null } catch {
+        if ($_.Exception.Message -notmatch 'already exists') { throw }
+        $refused = $true
+    }
+    Assert-Test ($refused -and (Get-Content -Raw -LiteralPath $generatedConfig) -ceq $before) `
+        'Generating another setup overwrote an existing private Worker configuration.'
+
     Set-Content -LiteralPath $app -Value 'Invoke-FakeSpeBackup @args'
     New-Item -ItemType File -Path $legacyDll | Out-Null
     foreach ($launch in @(
@@ -179,10 +239,12 @@ try {
     $backupEnv.Remove('SPE_BACKUP_SECRET_NAME')
     $backupEnv.Remove('SPE_VAULT_URL')
     $backupEnv.SPE_BACKUP_CERTIFICATE_PATH = '/etc/spe-backup/certificates/spe-backup.example/spe-backup.pem'
+    $backupEnv.SPE_BACKUP_CERTIFICATE_THUMBPRINT = 'a' * 40
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
     $certProbe = $fixtureState.calls[-1]
     Assert-Test ($certProbe.BackupCertificate -eq $backupEnv.SPE_BACKUP_CERTIFICATE_PATH -and
+        $certProbe.BackupThumbprint -eq $backupEnv.SPE_BACKUP_CERTIFICATE_THUMBPRINT -and
         $null -eq $certProbe.BackupSecret -and $null -eq $certProbe.Vault) `
         'The certificate worker configuration did not clear the inherited secret and Vault settings.'
 
@@ -199,13 +261,25 @@ try {
     Assert-Test ($caught -and $fixtureState.calls.Count -eq $callCount) 'Conflicting credentials did not stop the job.'
 
     $backupEnv.Remove('SPE_BACKUP_CERTIFICATE_PATH')
+    $backupEnv.Remove('SPE_BACKUP_CERTIFICATE_THUMBPRINT')
     $backupEnv.SPE_VAULT_URL = $environment.SPE_VAULT_URL
     $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
     & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Probe -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
-    Assert-Test ($null -eq $fixtureState.calls[-1].BackupCertificate -and $fixtureState.calls[-1].BackupSecret -eq 'backup-secret-name') `
-        'The worker did not clear an inherited certificate path in secret mode.'
+    Assert-Test ($null -eq $fixtureState.calls[-1].BackupCertificate -and $null -eq $fixtureState.calls[-1].BackupThumbprint -and
+        $fixtureState.calls[-1].BackupSecret -eq 'backup-secret-name') `
+        'The worker did not clear inherited certificate settings in secret mode.'
+
+    $workerConfig.backup.containers = @('b!source', 'b!second')
+    $workerConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
+    $fixtureState.calls.Clear()
+    & (Join-Path $scripts 'Invoke-SpeHybridWorker.ps1') -Operation Verify -ConfigDirectory $fixture -ApplicationPath $app | Out-Null
+    Assert-Test (($fixtureState.calls | ForEach-Object { $_.Arguments -join ' ' }) -join ';' -ceq
+        'verify --container b!source --checkpoint latest;verify --container b!second --checkpoint latest') `
+        'Verify did not check each configured container without starting a backup.'
 
     $fixtureState.mounted = $false
+    $unmountedDirectory = & (Join-Path $scripts 'Get-SpeWorkerDataDirectory.ps1') -ConfigurationPath $config -AllowUnmounted
+    Assert-Test ($unmountedDirectory -ceq '/var/lib/spe-backup') 'The installer could not resolve the data disk path before mounting.'
     $callCount = $fixtureState.calls.Count
     $caught = $false
     try {
@@ -217,6 +291,6 @@ try {
     Assert-Test ($caught -and $fixtureState.calls.Count -eq $callCount) 'An unmounted data disk did not stop the job.'
     'PowerShell worker tests passed.'
 } finally {
-    Remove-Item -LiteralPath $app, $legacyDll, $config, $restore -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $app, $legacyDll, $config, $restore, $generatedConfig, $publicCer -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture
 }

@@ -15,6 +15,9 @@ whole directory; the worker runs `SpeBackup` directly and needs the .NET 10 runt
 
 ## Deploy
 
+For an end-to-end certificate-based backup setup, see the
+[Windows PC and Ubuntu Worker walkthrough](docs/certificate-backup-walkthrough.md).
+
 ### Azure foundation
 
 You can deploy the foundation after registering the Entra apps, even if
@@ -41,10 +44,11 @@ if (-not (Test-Path -LiteralPath .\infra\main.local.bicepparam)) {
 }
 ```
 
-Set `$tenantId`, `$subscriptionId`, and `$resourceGroup` to the SPE consuming
+Set `$tenantId`, `$subscriptionId`, and `$resourceGroup` to the Azure deployment
 tenant, approved subscription, and existing resource group. Use the same
-cloud and tenant as the Entra apps. For Global, change `$cloud` and `cloud`
-in the local parameter file to `global`.
+cloud as the SPE apps, but use the SPE consuming tenant for the Worker app
+authentication when the tenants differ. For Global, change `$cloud` and
+`cloud` in the local parameter file to `global`.
 
 ```powershell
 $cloud = 'china'

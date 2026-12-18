@@ -1,6 +1,9 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string] $ConfigurationPath)
+param(
+    [Parameter(Mandatory)][string] $ConfigurationPath,
+    [switch] $AllowUnmounted
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -15,12 +18,15 @@ if ($directory -isnot [string] -or $directory -notmatch '^/[^/]+(?:/[^/]+)*/?$' 
     throw 'dataDiskDirectory must be an absolute Linux data disk mount path without relative segments.'
 }
 $directory = $directory.TrimEnd('/')
-$resolved = & /usr/bin/realpath -e -- $directory 2>$null
+$mode = if ($AllowUnmounted) { '-m' } else { '-e' }
+$resolved = & /usr/bin/realpath $mode -- $directory 2>$null
 if ($LASTEXITCODE -ne 0 -or $resolved -cne $directory) {
     throw 'The worker data disk directory must exist and cannot traverse a symbolic link.'
 }
-& /usr/bin/mountpoint -q -- $directory
-if ($LASTEXITCODE -ne 0) {
-    throw 'The configured worker data disk directory is not mounted. No data will be written to the OS disk.'
+if (-not $AllowUnmounted) {
+    & /usr/bin/mountpoint -q -- $directory
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The configured worker data disk directory is not mounted. No data will be written to the OS disk.'
+    }
 }
 $directory

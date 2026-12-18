@@ -86,13 +86,15 @@ for ($i = 0; $i -lt $names.Count; $i++) {
 & $launchers['spe-restore']
 & $launchers['spe-restore'] -Mode apply
 & $launchers['spe-backup-hourly'] -Mode probe
+& $launchers['spe-backup-hourly'] -Mode verify
 Assert-Test (($fixture.launches | ForEach-Object {
     $operationIndex = [Array]::IndexOf($_, '-Operation')
     $_[($operationIndex + 1)..($_.Count - 1)] -join ' '
-}) -join ',' -ceq 'Hourly,Daily,Monthly,Restore,Restore -Apply,Probe') 'PowerShell Runbook dispatched unexpected worker commands.'
+}) -join ',' -ceq 'Hourly,Daily,Monthly,Restore,Restore -Apply,Probe,Verify') 'PowerShell Runbook dispatched unexpected worker commands.'
 
 Assert-Failure { & $launchers['spe-restore'] -Mode '--apply' } 'Unsupported runbook mode'
-Assert-Test ($fixture.launches.Count -eq 6) 'Invalid restore mode launched a worker process.'
+Assert-Failure { & $launchers['spe-backup-daily'] -Mode verify } 'Unsupported runbook mode'
+Assert-Test ($fixture.launches.Count -eq 7) 'An invalid mode launched a worker process.'
 $fixture.exitCode = 75
 Assert-Failure { & $launchers['spe-backup-hourly'] } 'holds the worker lock'
 $lastLaunch = $fixture.launches[-1]

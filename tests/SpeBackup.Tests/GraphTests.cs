@@ -521,6 +521,7 @@ public sealed class GraphTests
         var path = Path.Combine(directory.FullName, "worker.pem");
         var secretSetting = $"SPE_{role}_SECRET_NAME";
         var certificateSetting = $"SPE_{role}_CERTIFICATE_PATH";
+        var thumbprintSetting = $"SPE_{role}_CERTIFICATE_THUMBPRINT";
         var settings = new Dictionary<string, string?>
         {
             ["SPE_TENANT_ID"] = Guid.NewGuid().ToString("D"),
@@ -528,7 +529,8 @@ public sealed class GraphTests
             ["SPE_MI_CLIENT_ID"] = null,
             ["SPE_VAULT_URL"] = null,
             [secretSetting] = null,
-            [certificateSetting] = path
+            [certificateSetting] = path,
+            [thumbprintSetting] = null
         };
         var original = settings.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);
         try
@@ -540,6 +542,19 @@ public sealed class GraphTests
             var service = new AzureServices(Cloud.China);
             Assert.Equal("b!fixture", (await service.DriveAsync(client, "b!fixture", role, default)).ContainerId);
 
+            Environment.SetEnvironmentVariable(thumbprintSetting, certificate.Thumbprint.ToLowerInvariant());
+            Assert.Equal("b!fixture", (await service.DriveAsync(client, "b!fixture", role, default)).ContainerId);
+
+            var otherThumbprint = (certificate.Thumbprint[0] == '0' ? "1" : "0") + certificate.Thumbprint[1..];
+            Environment.SetEnvironmentVariable(thumbprintSetting, otherThumbprint);
+            var mismatch = await Assert.ThrowsAsync<ToolException>(() => service.DriveAsync(client, "b!fixture", role, default));
+            Assert.Contains($"does not match {thumbprintSetting}", mismatch.Message);
+
+            Environment.SetEnvironmentVariable(thumbprintSetting, certificate.GetCertHashString(HashAlgorithmName.SHA256));
+            var wrongType = await Assert.ThrowsAsync<ToolException>(() => service.DriveAsync(client, "b!fixture", role, default));
+            Assert.Contains("SHA-1 certificate thumbprint", wrongType.Message);
+
+            Environment.SetEnvironmentVariable(thumbprintSetting, certificate.Thumbprint);
             Environment.SetEnvironmentVariable(secretSetting, "not-a-fallback");
             var conflict = await Assert.ThrowsAsync<ToolException>(() => service.DriveAsync(client, "b!fixture", role, default));
             Assert.Contains("Configure only one", conflict.Message);

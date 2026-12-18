@@ -1,5 +1,8 @@
 # Deployment configuration and operations
 
+For the certificate-based setup and verification sequence across the PC
+and Worker VM, see the [backup walkthrough](certificate-backup-walkthrough.md).
+
 Use the [README deployment commands](../README.md#deploy) after preparing
 the settings below. The templates do not create or modify SPE containers,
 Microsoft Entra app registrations, Graph permissions, or secrets.
@@ -370,11 +373,42 @@ does not need Key Vault to authenticate to SPE in this mode. Azure Blob
 access still uses the VM managed identity. Do not copy the PEM off the VM,
 place it in the publish directory, or commit either certificate file.
 
+Set the optional matching `SPE_*_CERTIFICATE_THUMBPRINT` to the 40-digit
+hexadecimal SHA-1 thumbprint of the registered `.cer` to detect a wrong PEM
+file before requesting a Graph token. This is the Entra thumbprint, not the
+SHA-256 fingerprint shown by the generation script. Keep the thumbprint with
+the PEM path in private configuration; update both when rotating the credential.
+
 Deploy the updated CLI and Worker scripts together. The Blob probe does not
 verify certificate authentication; run a backup or restore preview against an
 authorized test container using the matching app. To rotate, rerun the script,
 upload the new `.cer` alongside the old credential, switch the PEM path,
 and verify a test job before removing the old credential and PEM.
+
+### List live SPE container files
+
+The [shell inventory script](../scripts/List-SpeContainerFiles.sh) reads a
+live SPE container recursively through Microsoft Graph using the backup
+app's existing certificate. It only uses read requests, does not contact
+Blob Storage, and uses a temporary Azure CLI profile rather than the
+operator's login. The Worker needs Azure CLI and PowerShell 7.5 or later.
+The existing Graph consent and SPE container-type grants still apply.
+
+Stage the script on the Worker and install it where `hweautomation` can
+read it. Run it with the Worker configuration:
+
+```bash
+sudo install -o root -g root -m 0755 ./List-SpeContainerFiles.sh /opt/spe-backup/
+sudo -u hweautomation bash /opt/spe-backup/List-SpeContainerFiles.sh /etc/spe-backup/worker.json
+```
+
+With one configured backup container, the script selects it by default.
+Otherwise, pass the source container ID as the second argument. Output is
+one JSON object per file: relative path, name, size in bytes, created and
+modified times, MIME type, and version tags where Graph returns them.
+This is a live inventory, not a snapshot or a report of custom columns.
+Keep output private and outside Git; treat output as incomplete if the
+script exits with an error.
 
 ## Runtime environment
 
@@ -394,6 +428,7 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 | `SPE_VAULT_URL` | Required for a Key Vault secret; HTTPS origin ending in `.vault.azure.cn` (China) or `.vault.azure.net` (Global) |
 | `SPE_BACKUP_CLIENT_ID` / `SPE_RESTORE_CLIENT_ID` | Backup and restore application IDs, respectively |
 | `SPE_BACKUP_CERTIFICATE_PATH` / `SPE_RESTORE_CERTIFICATE_PATH` | Absolute Worker path to the corresponding PEM bundle with private key; mutually exclusive with that role's secret name |
+| `SPE_BACKUP_CERTIFICATE_THUMBPRINT` / `SPE_RESTORE_CERTIFICATE_THUMBPRINT` | Optional SHA-1 thumbprint of the corresponding registered public certificate; requires that role's certificate path |
 | `SPE_BACKUP_SECRET_NAME` / `SPE_RESTORE_SECRET_NAME` | Key Vault secret **name** when that role uses a client secret instead |
 | `SPE_PROVISION_CLIENT_ID` / `SPE_PROVISION_SECRET_NAME` | Separate provisioning application ID and its Key Vault secret **name**, only for applied `create-target` |
 | `SPE_ACCESS_CLIENT_ID` / `SPE_ACCESS_SECRET_NAME` | Separate application ID and private Key Vault secret **name** for `restore-container-access` |
@@ -404,10 +439,11 @@ each role. The CLI uses only Blob credentials for `list`, `verify`, and `seal`.
 Set the optional top-level `dataDiskDirectory` in `worker.local.json` to the
 mounted data disk path. For example, add `"dataDiskDirectory": "/mnt/spe-data"`
 alongside the existing `backup` and `restore` keys. Omit it to keep
-`/var/lib/spe-backup`. Use an existing Linux mount path, not a symbolic link.
-The installer and Runbooks fail if the disk is not mounted. The worker uses
-`scratch` and `logs` under that mount for transfers and local logs; the job
-lock is in the same `scratch` directory.
+`/var/lib/spe-backup`. Use an absolute Linux mount path, not a symbolic link.
+The installer can mount the formatted LUN 0 volume at an empty directory
+and persist it by UUID in `/etc/fstab`. Runbooks still fail if the disk is
+not mounted. The worker uses `scratch` and `logs` under that mount for
+transfers and local logs; the job lock is in the same `scratch` directory.
 
 ## Install the worker
 
@@ -423,9 +459,10 @@ lock is in the same `scratch` directory.
    ```powershell
    az network bastion tunnel --name $bastionName --resource-group $resourceGroup --target-resource-id $vmId --resource-port 22 --port 50022
    ```
-3. Install .NET 10 Runtime and PowerShell 7.6 at `/usr/bin/pwsh` from an
-   approved mirror or verified offline packages. For the default Runbook
-   runtime, set `powershell_7_6_path="/usr/bin/pwsh"` in `/etc/environment`.
+3. [Install the Worker prerequisites](#install-the-worker-prerequisites) from
+   an approved mirror or verified offline packages. For the default Runbook
+   runtime, the offline installer sets `powershell_7_6_path="/usr/bin/pwsh"` in
+   `/etc/environment`.
    For another Runbook runtime, install its PowerShell version side by side
    and set `powershell_7_4_path` or `powershell_7_2_path` to its binary. The
    local script still uses `/usr/bin/pwsh` (7.5 or later). Restart the VM
@@ -433,10 +470,15 @@ lock is in the same `scratch` directory.
    connectivity, and the extension's OS dependencies. Approve only required
    package and extension HTTPS destinations.
 4. Identify the data disk at LUN 0 (typically `/dev/disk/azure/scsi1/lun0`).
-   Initialize it **only if confirmed empty and new**. Mount it by UUID at
-   the configured data directory and keep it worker-only. Transfer the
+   Initialize it separately **only if confirmed empty and new**; the
+   installer never formats a disk. It mounts one existing ext4 or XFS
+   filesystem on LUN 0 (whole disk or one partition) at `dataDiskDirectory`
+   and adds a UUID-based `nofail` mount for future boots. It refuses to hide
+   existing files or replace conflicting `/etc/fstab` entries. Other
+   already-mounted data disks are kept as configured by the operator. Transfer the
    [published Linux x64 executable and its dependencies](../README.md#build) and the
    [installer](../scripts/Install-SpeHybridWorker.sh),
+   [shell mount helper](../scripts/Mount-SpeWorkerDataDisk.sh),
    [data disk resolver](../scripts/Get-SpeWorkerDataDirectory.ps1),
    [worker script](../scripts/Invoke-SpeHybridWorker.ps1), and
    [backup script](../scripts/Invoke-SpeBackup.ps1) to the same staging
@@ -462,6 +504,38 @@ lock is in the same `scratch` directory.
    To switch mount paths, pause and drain jobs first. Keep or migrate the
    existing scratch and log directories before resuming the schedules.
 
+### Install the Worker prerequisites
+
+For the default PowerShell 7.6 Runbook runtime, use the
+[offline Ubuntu x64 installer](../infra/scripts/Install-SpeWorkerPrerequisites.sh)
+on the existing Worker. It installs .NET 10 Runtime (not the SDK) and
+PowerShell 7.6 without requesting internet access on the VM. It verifies
+both runtimes and does not replace incompatible existing installations.
+
+On an approved download machine, obtain the Linux x64 archives from the
+[.NET 10 Runtime releases](https://dotnet.microsoft.com/download/dotnet/10.0)
+and [PowerShell releases](https://github.com/PowerShell/PowerShell/releases).
+Verify each archive against its publisher's checksum. Put the verified
+archives in one bundle directory as `dotnet-runtime-linux-x64.tar.gz` and
+`powershell-linux-x64.tar.gz`. Generate `SHA512SUMS` for the two renamed files
+with `sha512sum dotnet-runtime-linux-x64.tar.gz powershell-linux-x64.tar.gz > SHA512SUMS`
+or the equivalent SHA-512 hashes from `Get-FileHash` (one `hash  filename`
+entry per line). Transfer the bundle and installer over the approved Bastion
+tunnel, not through a public storage endpoint.
+
+```bash
+sudo bash ./Install-SpeWorkerPrerequisites.sh ./worker-prerequisites
+dotnet --list-runtimes
+/usr/bin/pwsh --version
+```
+
+Look for `Microsoft.NETCore.App 10.0.x` and `PowerShell 7.6.x`. If a runtime
+cannot start, use approved packages for any missing Ubuntu native libraries;
+do not open the Worker firewall broadly. If the installer added the
+Runbook runtime path, restart the VM in an approved maintenance window
+before running a job. Installing prerequisites does not install the backup
+CLI or overwrite its configuration.
+
 ## Publish runbooks and schedules
 
 The foundation creates unpopulated Runbooks. The
@@ -472,10 +546,13 @@ The foundation creates unpopulated Runbooks. The
 Start `spe-backup-hourly` on Hybrid Worker group `spe-linux` with `Mode=probe`.
 This checks the installation and Blob read path without touching SPE. If
 cloud logging is enabled, verify the run log in the private logs container
-using an authorized reader. Run a backup with `Mode` empty against a test
-container and check the checkpoint before deploying schedules. Use distinct
-UTC start times at least five minutes in the future, and set the monthly
-start on the first day of a month.
+using an authorized reader. Run a backup with `Mode` empty against an approved
+test container, then start `spe-backup-hourly` with `Mode=verify` to validate
+the latest checkpoint of each configured source without starting another
+backup. Verification reads the archived bytes and does not contact SPE.
+Wait for these checks before deploying schedules. Use distinct UTC start
+times at least five minutes in the future, and set the monthly start on the
+first day of a month.
 
 Hourly backs up incrementally. Daily builds and verifies a full manifest.
 Monthly seals the last committed checkpoint from the **previous** UTC month.

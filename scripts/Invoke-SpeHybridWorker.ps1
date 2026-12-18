@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Hourly', 'Daily', 'Monthly', 'Probe', 'Restore')]
+    [ValidateSet('Hourly', 'Daily', 'Monthly', 'Probe', 'Verify', 'Restore')]
     [string] $Operation,
     [switch] $Apply,
     [string] $ConfigDirectory = '/etc/spe-backup',
@@ -32,14 +32,18 @@ if ($null -eq $settings -or $null -eq $settings.environment) { throw "Missing $r
 
 $prefix = "SPE_$($role.ToUpperInvariant())"
 $certificateKey = "${prefix}_CERTIFICATE_PATH"
+$thumbprintKey = "${prefix}_CERTIFICATE_THUMBPRINT"
 $secretKey = "${prefix}_SECRET_NAME"
 $useCertificate = $settings.environment.Contains($certificateKey)
 if ($useCertificate -eq $settings.environment.Contains($secretKey)) {
     throw "Configure exactly one of $certificateKey and $secretKey."
 }
+if (-not $useCertificate -and $settings.environment.Contains($thumbprintKey)) {
+    throw "$thumbprintKey requires $certificateKey."
+}
 $keys = @('SPE_CLOUD', 'SPE_TENANT_ID', 'SPE_BLOB_URL', 'SPE_STATE_CONTAINER',
     'SPE_ARCHIVE_CONTAINER', 'SPE_MI_CLIENT_ID', "${prefix}_CLIENT_ID")
-$optionalKeys = @('SPE_LOG_CONTAINER', 'SPE_TRANSFER_CONCURRENCY', 'SPE_TRANSFER_MAX_BYTES')
+$optionalKeys = @('SPE_LOG_CONTAINER', 'SPE_TRANSFER_CONCURRENCY', 'SPE_TRANSFER_MAX_BYTES', $thumbprintKey)
 if ($useCertificate) {
     $keys += $certificateKey
     $optionalKeys += 'SPE_VAULT_URL', $secretKey
@@ -97,6 +101,13 @@ if ($containers.Count -eq 0 -or @($containers | Where-Object { $_ -cnotmatch '^b
 if ($Operation -eq 'Probe') {
     & $app list --container $containers[0]
     if ($LASTEXITCODE -ne 0) { throw "Worker Blob probe failed (exit $LASTEXITCODE)." }
+    return
+}
+if ($Operation -eq 'Verify') {
+    foreach ($container in $containers) {
+        & $app verify --container $container --checkpoint latest
+        if ($LASTEXITCODE -ne 0) { throw "Worker archive verification failed (exit $LASTEXITCODE)." }
+    }
     return
 }
 
