@@ -1092,7 +1092,8 @@ a private Worker JSON. Replace the sample values with your test settings.
     },
     "targetContainer": "b!fixture",
     "columns": ["FixtureTag", "FixtureLabel"],
-    "manifest": "/var/lib/spe-seed/scratch/seed-fixture.local.jsonl"
+    "manifest": "/var/lib/spe-seed/scratch/seed-fixture.local.jsonl",
+    "retry": { "maxRetries": 4, "initialDelayMs": 500, "maxDelaySeconds": 300 }
   }
 }
 ```
@@ -1113,6 +1114,24 @@ config="$HOME/.config/spe-seed/seed.local.json"
 values. When using `--config`, `seed.environment` is used as a whole; it
 does not inherit missing settings from the process or other Worker roles.
 The configuration cannot enable `--apply`.
+
+The optional `seed.retry` object applies to Seed's Graph and SharePoint
+transfer requests, not to Backup or Restore. Omitted settings use the
+defaults above:
+
+- `maxRetries`: additional attempts per request, from 0 to 10. Set 0 to
+  disable retries.
+- `initialDelayMs`: initial exponential backoff in milliseconds before
+  jitter, from 100 to 60000, no greater than the configured maximum delay.
+- `maxDelaySeconds`: maximum backoff or accepted server retry delay, from
+  1 to 300. Seed honors `Retry-After` within this limit and stops if the
+  server asks for a longer wait.
+
+Seed reports scheduled retries on standard error. It retries throttled
+requests (HTTP 429) and retries safe reads or upload ranges on transport
+errors or HTTP 502/503/504. It does not blindly replay a creation or
+update whose outcome is unknown, or restart an entire upload run. If a
+run fails, keep its private cleanup manifest and inspect the target.
 
 Without `--config`, set the same environment variables on the Worker and
 pass the job inputs on the command line:
@@ -1137,6 +1156,11 @@ test tag in each selected column. The 200 generated binary files include
 1 GiB file. Total content is less than 2 GiB. Only one file is generated
 on the local disk at a time; large files use the existing chunked upload
 path. Run before starting backup jobs on the test container.
+
+Upload apply prints progress to standard error: completed folders and
+files, current file generation or upload, and bytes acknowledged for
+large uploads. A folder or file counts as complete after its tags have
+been verified. The final JSON result remains on standard output.
 
 Keep the private JSONL manifest outside Git and choose a new path for
 each apply. The `created` records list the container-relative paths and
@@ -1196,7 +1220,10 @@ have permission to read and delete files in that container. Cleanup only
 acts on file records with both `intent` and `created` entries. It checks
 the current path, item ID, and size, streams the file to verify its saved
 SHA-256 without writing it to scratch, and uses `If-Match` to guard the
-delete. It never permanently deletes anything.
+delete. It never permanently deletes anything. Apply reports the current
+file check, completed checks, cumulative recycled count, and each
+outcome on standard error. The final JSON report stays on standard
+output, and the offline preview does not emit progress.
 
 The report distinguishes recycled files, files not found, and files that
 failed verification. A rerun skips files that are no longer at their

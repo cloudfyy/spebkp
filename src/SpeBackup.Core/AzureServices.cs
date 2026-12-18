@@ -50,6 +50,10 @@ internal sealed class AzureServices
     public async Task<GraphDrive> DriveAsync(HttpClient http, string container, string role, CancellationToken ct) =>
         new(http, cloud, await GraphCredentialAsync(role, ct), container);
 
+    public async Task<GraphDrive> DriveAsync(
+        HttpClient http, string container, string role, GraphRetryOptions retryOptions, CancellationToken ct) =>
+        new(http, cloud, await GraphCredentialAsync(role, ct), container, retryOptions);
+
     public Guid TenantId => Guid.Parse(GuidValue("SPE_TENANT_ID"));
 
     public Task<GraphDrive> AccessRecoveryDriveAsync(HttpClient http, string container, CancellationToken ct)

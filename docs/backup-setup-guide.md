@@ -184,6 +184,7 @@ scp -P 50022 -i $key -r @files $remote
 - `columns`：供 Seed 写入的纯文本列内部名称。可以填现有列，也可以用下方的 `create-columns` 命令创建缺失的测试列。
 - `environment.SPE_RESTORE_CLIENT_ID` 和 `environment.SPE_RESTORE_CERTIFICATE_PATH`：已授权的测试应用 ID 和 VM 上可由 `hweautomation` 读取的 PEM 绝对路径。测试应用须有读取列定义、上传文件和更新字段的权限。
 - `environment.SPE_SCRATCH_DIR` 和 `manifest`：挂载数据盘下的 `<dataDiskDirectory>/scratch/seed` 和该目录中尚不存在的 `.jsonl` 清单。每次上传使用新清单路径。
+- `retry`（可选）：配置单个请求的重试次数和等待时间，例如 `"retry": {"maxRetries": 4, "initialDelayMs": 500, "maxDelaySeconds": 300}`。省略时使用示例中的默认值；设 `maxRetries` 为 0 可关闭重试。详见 [Seed 重试配置](./configuration.md#use-a-private-seed-configuration)。
 
 在 Windows PC 复用同一个 Bastion 隧道、`$key` 和 `$remote`，分别上传完整发布目录和私有配置：
 
@@ -264,6 +265,8 @@ sudo -u hweautomation /opt/spe-seed/app/SpeSeed --config /etc/spe-seed/seed.loca
 ```bash
 sudo -u hweautomation /opt/spe-seed/app/SpeSeed --config /etc/spe-seed/seed.local.json --apply
 ```
+
+上传时会在标准错误显示目录和文件进度、大文件已确认的分块字节数，以及请求重试的原因和等待时间。文件的标签经读回确认后才计入完成数；最终结果仍以 JSON 输出到标准输出。重试不会重新启动整批上传；请求结果不确定时，保留私有清单并核对容器后再处理。
 
 上传完成后再执行备份验证。保留私有 JSONL 清单，后续可按[清理步骤](./configuration.md#clean-up-uploaded-test-files)回收本次上传的文件。再次生成时先换一个清单路径，不能覆盖旧清单。
 

@@ -14,15 +14,23 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     : ISourceDrive, ITargetDrive, IItemMetadataTarget
 {
     private const int ChunkSize = 32 * 320 * 1024;
-    private const int MaxRetries = 4;
-    private static readonly TimeSpan MaxRetryWait = TimeSpan.FromMinutes(5);
     private const string ItemFields = "id,name,parentReference,folder,file,deleted,size,eTag,cTag,lastModifiedDateTime";
     private const string ContainersPath = "storage/fileStorage/containers";
     public string ContainerId => container ?? throw new ToolException("This operation requires an existing SPE container.");
+    public event Action<long, long>? UploadRangeAcknowledged;
+    public event Action<int, TimeSpan, HttpStatusCode?>? RetryScheduled;
     private string drive => $"drives/{Segment(ContainerId)}";
     private string storage => $"{ContainersPath}/{Segment(ContainerId)}";
+    private readonly GraphRetryOptions retryOptions = GraphRetryOptions.Default;
     private long throttleUntil;
     private enum RetryPolicy { None, ThrottledOnly, Transient }
+
+    public GraphDrive(HttpClient http, Cloud cloud, TokenCredential credential, string? container, GraphRetryOptions retryOptions)
+        : this(http, cloud, credential, container)
+    {
+        retryOptions.Validate();
+        this.retryOptions = retryOptions;
+    }
 
     public static HttpClient CreateHttpClient() => new(new SocketsHttpHandler
     {
@@ -655,6 +663,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             if (serverOffset != offset + count)
                 throw new ToolException("The upload session did not confirm the requested byte range. Resume the restore to recheck it.");
             offset = serverOffset;
+            UploadRangeAcknowledged?.Invoke(offset, total);
         }
         throw new ToolException("The upload session did not confirm a committed file. Inspect the target before retrying.");
     }
@@ -787,30 +796,38 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             {
                 response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             }
-            catch (HttpRequestException) when (policy == RetryPolicy.Transient && attempt < MaxRetries)
+            catch (HttpRequestException) when (policy == RetryPolicy.Transient && attempt < retryOptions.MaxRetries)
             {
-                await Task.Delay(Backoff(attempt), ct);
+                var delay = retryOptions.Backoff(attempt);
+                RetryScheduled?.Invoke(attempt + 1, delay, null);
+                await Task.Delay(delay, ct);
                 continue;
             }
-            var throttled = response.StatusCode == HttpStatusCode.TooManyRequests;
-            if (!throttled && (policy != RetryPolicy.Transient || attempt >= MaxRetries ||
-                response.StatusCode is not (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)))
+            var status = response.StatusCode;
+            var throttled = status == HttpStatusCode.TooManyRequests;
+            if (!throttled && (policy != RetryPolicy.Transient || attempt >= retryOptions.MaxRetries ||
+                status is not (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)))
                 return response;
 
-            var wait = RetryDelay(response) ?? Backoff(attempt);
+            var maxDelay = retryOptions.MaxDelay;
+            var wait = RetryDelay(response) ?? retryOptions.Backoff(attempt);
             if (throttled)
             {
-                DelayOtherRequests(wait > MaxRetryWait ? MaxRetryWait : wait);
+                DelayOtherRequests(wait > maxDelay ? maxDelay : wait);
                 if (policy == RetryPolicy.None)
                     return response;
             }
             using (response)
             {
-                if (wait > MaxRetryWait)
-                    throw new ToolException($"Graph or SharePoint requested a retry delay longer than five minutes (HTTP {(int)response.StatusCode}). Retry the job later.");
-                if (attempt >= MaxRetries)
+                if (wait > maxDelay)
+                {
+                    var limit = retryOptions.MaxDelaySeconds == 300 ? "five minutes" : $"the configured limit of {retryOptions.MaxDelaySeconds} s";
+                    throw new ToolException($"Graph or SharePoint requested a retry delay longer than {limit} (HTTP {(int)status}). Retry the job later.");
+                }
+                if (attempt >= retryOptions.MaxRetries)
                     throw new ToolException("Graph or SharePoint is still throttling this operation (HTTP 429) after the retry limit. Wait before retrying the job.");
             }
+            RetryScheduled?.Invoke(attempt + 1, wait, status);
             if (!throttled)
                 await Task.Delay(wait, ct);
         }
@@ -835,9 +852,6 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
             current = observed;
         }
     }
-
-    private static TimeSpan Backoff(int attempt) =>
-        TimeSpan.FromMilliseconds(500 * (1 << attempt) + Random.Shared.Next(250));
 
     // The scratch download owns the stream, not the individual HTTP attempts.
     private sealed class ReplayableUploadContent(Stream source, long start) : HttpContent

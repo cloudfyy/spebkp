@@ -59,18 +59,23 @@ internal sealed record SeedCleanup(
         return new SeedCleanup(container, rootFolder, [.. confirmed.Values], [.. pending.Keys]);
     }
 
-    public async Task<SeedCleanupOutcome[]> ApplyAsync(GraphDrive drive, CancellationToken ct)
+    public async Task<SeedCleanupOutcome[]> ApplyAsync(GraphDrive drive, CancellationToken ct, TextWriter? diagnostics = null)
     {
         if (drive.ContainerId != TargetContainer)
             throw new ToolException("The selected drive does not match the test container in the cleanup manifest.");
 
         _ = await drive.RootIdAsync(ct);
         var outcomes = new SeedCleanupOutcome[Files.Length];
+        var recycled = 0;
         for (var index = 0; index < Files.Length; index++)
         {
             var file = Files[index];
+            diagnostics?.WriteLine($"Seed cleanup file {index + 1}/{Files.Length}: checking identity and content ({file.Bytes} expected bytes).");
             var status = await drive.RecycleMatchingFileAsync(file.Path, file.ItemId, file.Bytes, file.Sha256, ct);
             outcomes[index] = new SeedCleanupOutcome(file.Path, status);
+            if (status == FileRecycleStatus.Recycled)
+                recycled++;
+            diagnostics?.WriteLine($"Seed cleanup files checked: {index + 1}/{Files.Length}; recycled: {recycled}; result: {status}.");
         }
         return outcomes;
     }

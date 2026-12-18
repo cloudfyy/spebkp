@@ -6,7 +6,8 @@ namespace SpeSeed;
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record SeedConfiguration(
-    string? TargetContainer, string[]? Columns, string? Manifest, Dictionary<string, string> Environment)
+    string? TargetContainer, string[]? Columns, string? Manifest, Dictionary<string, string> Environment,
+    GraphRetryOptions? Retry = null)
 {
     private static readonly HashSet<string> EnvironmentKeys = new(StringComparer.Ordinal)
     {
@@ -39,6 +40,7 @@ internal sealed record SeedConfiguration(
                 throw new ToolException("--config must contain a seed.environment object.");
             if (settings.Environment.Any(pair => !EnvironmentKeys.Contains(pair.Key) || string.IsNullOrWhiteSpace(pair.Value)))
                 throw new ToolException("seed.environment must contain only supported Seed setting names and nonempty string values.");
+            settings.Retry?.Validate();
             return settings;
         }
         catch (JsonException error)

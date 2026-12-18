@@ -46,8 +46,11 @@ root.SetAction((parse, ct) => RunAsync(async () =>
     var cloud = Cloud.ForSetting(readSetting("SPE_CLOUD"));
     var scratch = AzureServices.GetScratchDisk(readSetting);
     using var http = GraphDrive.CreateHttpClient();
-    var drive = await new AzureServices(cloud, readSetting).DriveAsync(http, container, "RESTORE", ct);
-    var result = await new SeedRun(drive, drive, scratch).ApplyAsync(plan, container, columns, manifest, ct);
+    Console.Error.WriteLine("Seed: loading test application credentials.");
+    var drive = await OpenSeedDriveAsync(http, cloud, readSetting, container, configuration?.Retry, ct);
+    drive.UploadRangeAcknowledged += static (bytes, total) =>
+        Console.Error.WriteLine($"Seed current file: {bytes}/{total} bytes acknowledged by the upload session.");
+    var result = await new SeedRun(drive, drive, scratch, Console.Error).ApplyAsync(plan, container, columns, manifest, ct);
     Console.WriteLine(JsonSerializer.Serialize(result, Format.Json));
     return 0;
 }, ct));
@@ -78,7 +81,7 @@ createColumns.SetAction((parse, ct) => RunAsync(async () =>
 
     var cloud = Cloud.ForSetting(configuration.GetSetting("SPE_CLOUD"));
     using var http = GraphDrive.CreateHttpClient();
-    var drive = await new AzureServices(cloud, configuration.GetSetting).DriveAsync(http, container, "RESTORE", ct);
+    var drive = await OpenSeedDriveAsync(http, cloud, configuration.GetSetting, container, configuration.Retry, ct);
     var (created, existing) = await SeedColumns.CreateMissingAsync(drive, columns, ct);
     Console.WriteLine(JsonSerializer.Serialize(new { applied = true, targetContainer = container, created, existing }, Format.Json));
     return 0;
@@ -112,14 +115,15 @@ cleanup.SetAction((parse, ct) => RunAsync(async () =>
         return 0;
     }
 
+    Console.Error.WriteLine($"Seed cleanup: {plan.Files.Length} confirmed files to check; skipping {plan.Unconfirmed.Length} unconfirmed files.");
     SeedCleanupOutcome[] outcomes = [];
     if (plan.Files.Length > 0)
     {
         Func<string, string?> readSetting = configuration is null ? Environment.GetEnvironmentVariable : configuration.GetSetting;
         var cloud = Cloud.ForSetting(readSetting("SPE_CLOUD"));
         using var http = GraphDrive.CreateHttpClient();
-        var drive = await new AzureServices(cloud, readSetting).DriveAsync(http, container, "RESTORE", ct);
-        outcomes = await plan.ApplyAsync(drive, ct);
+        var drive = await OpenSeedDriveAsync(http, cloud, readSetting, container, configuration?.Retry, ct);
+        outcomes = await plan.ApplyAsync(drive, ct, Console.Error);
     }
     Console.WriteLine(JsonSerializer.Serialize(new
     {
@@ -130,6 +134,20 @@ cleanup.SetAction((parse, ct) => RunAsync(async () =>
         : 0;
 }, ct));
 return await root.Parse(args, new ParserConfiguration { ResponseFileTokenReplacer = null }).InvokeAsync();
+
+static async Task<GraphDrive> OpenSeedDriveAsync(HttpClient http, Cloud cloud, Func<string, string?> readSetting,
+    string container, GraphRetryOptions? retry, CancellationToken ct)
+{
+    var options = retry ?? GraphRetryOptions.Default;
+    var drive = await new AzureServices(cloud, readSetting).DriveAsync(http, container, "RESTORE", options, ct);
+    drive.RetryScheduled += (attempt, delay, status) =>
+    {
+        var reason = status is { } code ? $"HTTP {(int)code}" : "network error";
+        Console.Error.WriteLine(FormattableString.Invariant(
+            $"Seed retry {attempt}/{options.MaxRetries} after {delay.TotalSeconds:0.###} s ({reason})."));
+    };
+    return drive;
+}
 
 static Option<string> ConfigOption(bool required = false) => new("--config") { HelpName = "FILE", Required = required,
     Description = "An absolute path to a private Worker-style JSON file containing seed settings." };

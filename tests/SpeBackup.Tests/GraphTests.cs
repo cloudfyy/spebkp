@@ -186,6 +186,7 @@ public sealed class GraphTests
     public async Task Small_create_fails_on_conflict_and_large_upload_sends_exact_unauthenticated_ranges()
     {
         const int boundary = 32 * 320 * 1024;
+        var acknowledged = new List<(long Bytes, long Total)>();
         using var client = Client(
             request =>
             {
@@ -202,11 +203,13 @@ public sealed class GraphTests
             request =>
             {
                 CheckRange(request, 0, boundary - 1, boundary + 3);
+                Assert.Empty(acknowledged);
                 return Json($$"""{"nextExpectedRanges":["{{boundary}}-"]}""", HttpStatusCode.Accepted);
             },
             request =>
             {
                 CheckRange(request, boundary, boundary + 2, boundary + 3);
+                Assert.Equal(((long)boundary, boundary + 3L), Assert.Single(acknowledged));
                 return Throttled(TimeSpan.Zero);
             },
             request =>
@@ -214,10 +217,14 @@ public sealed class GraphTests
                 CheckRange(request, boundary, boundary + 2, boundary + 3);
                 return Json($$$"""{"id":"large","size":{{{boundary + 3}}},"file":{}}""", HttpStatusCode.Created);
             });
+        var drive = Drive(client);
+        drive.UploadRangeAcknowledged += (bytes, total) => acknowledged.Add((bytes, total));
         using var zero = new MemoryStream();
-        Assert.Equal("file", (await Drive(client).WriteFileAsync("root", "Sample.txt", null, zero, default)).Id);
+        Assert.Equal("file", (await drive.WriteFileAsync("root", "Sample.txt", null, zero, default)).Id);
+        Assert.Empty(acknowledged);
         using var large = new MemoryStream(new byte[boundary + 3]);
-        Assert.Equal(large.Length, (await Drive(client).WriteFileAsync("root", "Large.txt", null, large, default)).Size);
+        Assert.Equal(large.Length, (await drive.WriteFileAsync("root", "Large.txt", null, large, default)).Size);
+        Assert.Equal(((long)boundary, large.Length), Assert.Single(acknowledged));
     }
 
     [Theory]
@@ -313,6 +320,64 @@ public sealed class GraphTests
         Assert.Contains("429", error.Message);
         Assert.Contains(reason, error.Message);
         Assert.DoesNotContain("private error details", error.Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Configured_retry_budget_caps_throttled_writes(int maxRetries)
+    {
+        var calls = 0;
+        Func<HttpRequestMessage, HttpResponseMessage> respond = _ =>
+        {
+            calls++;
+            return Throttled(TimeSpan.Zero);
+        };
+        using var client = Client(Enumerable.Repeat(respond, maxRetries + 1).ToArray());
+        var drive = new GraphDrive(client, Cloud.China, new FakeToken(), "b!fixture", new GraphRetryOptions(MaxRetries: maxRetries));
+        var retries = new List<int>();
+        drive.RetryScheduled += (attempt, delay, status) =>
+        {
+            Assert.Equal(TimeSpan.Zero, delay);
+            Assert.Equal<HttpStatusCode?>(HttpStatusCode.TooManyRequests, status);
+            retries.Add(attempt);
+        };
+
+        var error = await Assert.ThrowsAsync<ToolException>(() => drive.CreateFolderAsync("root", "Example", default));
+        Assert.Equal(maxRetries + 1, calls);
+        Assert.Equal(Enumerable.Range(1, maxRetries), retries);
+        Assert.Contains("retry limit", error.Message);
+    }
+
+    [Fact]
+    public async Task A_retry_after_hint_above_the_configured_limit_is_not_replayed_early()
+    {
+        using var client = Client(_ => Throttled(TimeSpan.FromSeconds(2)));
+        var drive = new GraphDrive(client, Cloud.China, new FakeToken(), "b!fixture", new GraphRetryOptions(MaxDelaySeconds: 1));
+
+        var error = await Assert.ThrowsAsync<ToolException>(() => drive.RootIdAsync(default));
+        Assert.Contains("configured limit of 1 s", error.Message);
+    }
+
+    [Fact]
+    public async Task Configured_initial_backoff_is_reported_before_a_cancellable_retry()
+    {
+        using var client = Client(_ => Json("{}", HttpStatusCode.ServiceUnavailable));
+        var drive = new GraphDrive(client, Cloud.China, new FakeToken(), "b!fixture",
+            new GraphRetryOptions(InitialDelayMs: 1000, MaxDelaySeconds: 1));
+        using var stop = new CancellationTokenSource();
+        var scheduled = false;
+        drive.RetryScheduled += (attempt, delay, status) =>
+        {
+            Assert.Equal(1, attempt);
+            Assert.Equal(TimeSpan.FromSeconds(1), delay);
+            Assert.Equal<HttpStatusCode?>(HttpStatusCode.ServiceUnavailable, status);
+            scheduled = true;
+            stop.Cancel();
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => drive.RootIdAsync(stop.Token));
+        Assert.True(scheduled);
     }
 
     [Fact]
@@ -889,6 +954,7 @@ public sealed class GraphTests
         var hash = Format.Hash(SHA256.HashData("seed"u8));
         var plan = new SeedCleanup("b!fixture", root, [new(path, "test-file", 4, hash)], [$"{root}/unconfirmed.bin"]);
         var deleteSent = false;
+        using var progress = new StringWriter();
         using var client = Client(
             request =>
             {
@@ -912,11 +978,13 @@ public sealed class GraphTests
                 AssertGraph(request, "/v1.0/drives/b%21fixture/items/test-file");
                 Assert.Equal(HttpMethod.Delete, request.Method);
                 Assert.Equal("\"before-hash\"", Assert.Single(request.Headers.IfMatch).ToString());
+                Assert.Contains("Seed cleanup file 1/1: checking identity and content (4 expected bytes).", progress.ToString());
+                Assert.DoesNotContain("files checked:", progress.ToString());
                 deleteSent = true;
                 return new HttpResponseMessage(deleteStatus);
             });
 
-        var outcome = Assert.Single(await plan.ApplyAsync(Drive(client), default));
+        var outcome = Assert.Single(await plan.ApplyAsync(Drive(client), default, progress));
         Assert.True(deleteSent);
         Assert.Equal(path, outcome.Path);
         Assert.Equal(deleteStatus switch
@@ -925,6 +993,11 @@ public sealed class GraphTests
             HttpStatusCode.NotFound => FileRecycleStatus.NotFound,
             _ => FileRecycleStatus.VerificationFailed
         }, outcome.Status);
+        var recycled = deleteStatus == HttpStatusCode.NoContent ? 1 : 0;
+        var output = progress.ToString();
+        Assert.Contains($"Seed cleanup files checked: 1/1; recycled: {recycled}; result: {outcome.Status}.", output);
+        Assert.DoesNotContain(path, output);
+        Assert.DoesNotContain("test-file", output);
     }
 
     [Theory]

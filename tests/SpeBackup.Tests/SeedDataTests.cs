@@ -45,11 +45,24 @@ public sealed class SeedDataTests : IDisposable
         Assert.Equal(Path.Combine(work.FullName, "seed-config-fixture"), scratch.PrepareWorkspace("seed-config-fixture"));
     }
 
+    [Fact]
+    public void Seed_configuration_reads_retry_overrides_and_retains_omitted_defaults()
+    {
+        var path = Path.Combine(work.FullName, "seed.local.json");
+        File.WriteAllText(path, """{"seed":{"environment":{},"retry":{"maxRetries":0,"initialDelayMs":750}}}""");
+
+        var settings = Assert.IsType<SeedConfiguration>(SeedConfiguration.Read(path));
+        Assert.Equal(new GraphRetryOptions(0, 750, 300), settings.Retry);
+    }
+
     [Theory]
     [InlineData("{}", "must contain a seed configuration object")]
     [InlineData("{\"seed\":{\"targetContainer\":\"b!fixture\"}}", "must contain a seed.environment object")]
     [InlineData("{\"seed\":{\"environment\":{},\"apply\":true}}", "--apply is a command-line switch only")]
     [InlineData("{\"seed\":{\"environment\":{\"PATH\":\"fixture\"}}}", "only supported Seed setting names")]
+    [InlineData("{\"seed\":{\"environment\":{},\"retry\":{\"maxRetries\":11}}}", "maxRetries must be between 0 and 10")]
+    [InlineData("{\"seed\":{\"environment\":{},\"retry\":{\"initialDelayMs\":2000,\"maxDelaySeconds\":1}}}", "must not exceed the configured maximum delay")]
+    [InlineData("{\"seed\":{\"environment\":{},\"retry\":{\"maxRetry\":2}}}", "Invalid seed configuration JSON")]
     public void Seed_configuration_rejects_missing_sections_and_unsupported_settings(string json, string message)
     {
         var path = Path.Combine(work.FullName, "seed.local.json");
@@ -85,7 +98,8 @@ public sealed class SeedDataTests : IDisposable
         var service = new TestTarget();
         var plan = SmallPlan();
         var manifest = Path.Combine(work.FullName, "cleanup.jsonl");
-        var result = await new SeedRun(service, service, new ScratchDisk(work.FullName))
+        using var progress = new StringWriter();
+        var result = await new SeedRun(service, service, new ScratchDisk(work.FullName), progress)
             .ApplyAsync(plan, "b!fixture", ["FixtureTag", "FixtureLabel"], manifest, default);
         var entries = ReadManifest(manifest);
 
@@ -101,6 +115,13 @@ public sealed class SeedDataTests : IDisposable
         Assert.Equal(32768, service.Uploaded.Length);
         Assert.Equal("complete", Text(entries[^1], "phase"));
         Assert.Empty(Directory.GetFiles(work.FullName, "payload.bin", SearchOption.AllDirectories));
+        var output = progress.ToString();
+        Assert.Contains("Seed folders completed: 2/2.", output);
+        Assert.Contains("Seed file 1/1: generating 32768 bytes.", output);
+        Assert.Contains("Seed file 1/1: uploading 32768 bytes.", output);
+        Assert.Contains("Seed files completed: 1/1 (32768/32768 bytes).", output);
+        Assert.DoesNotContain("b!fixture", output);
+        Assert.DoesNotContain(manifest, output);
     }
 
     [Theory]
@@ -123,10 +144,12 @@ public sealed class SeedDataTests : IDisposable
         var service = new TestTarget { FailFileMetadata = true };
         var plan = SmallPlan();
         var manifest = Path.Combine(work.FullName, "cleanup.jsonl");
-        await Assert.ThrowsAsync<ToolException>(() => new SeedRun(service, service, new ScratchDisk(work.FullName))
+        using var progress = new StringWriter();
+        await Assert.ThrowsAsync<ToolException>(() => new SeedRun(service, service, new ScratchDisk(work.FullName), progress)
             .ApplyAsync(plan, "b!fixture", ["FixtureTag"], manifest, default));
 
         var entries = ReadManifest(manifest);
+        Assert.DoesNotContain("Seed files completed:", progress.ToString());
         Assert.DoesNotContain(entries, entry => Text(entry, "phase") == "complete");
         var created = Assert.Single(entries, entry => Text(entry, "phase") == "created" && Text(entry, "kind") == "file");
         Assert.Contains(Text(created, "itemId"), service.Items.Keys);

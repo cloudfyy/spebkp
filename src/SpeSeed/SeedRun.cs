@@ -7,11 +7,12 @@ namespace SpeSeed;
 
 internal sealed record SeedResult(string RunId, string RootFolder, int Files, int Folders, long Bytes, string Manifest);
 
-internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata, ScratchDisk scratch)
+internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata, ScratchDisk scratch, TextWriter? diagnostics = null)
 {
     public async Task<SeedResult> ApplyAsync(
         SeedPlan plan, string container, string[] columns, string manifestPath, CancellationToken ct)
     {
+        diagnostics?.WriteLine("Seed: checking the test container and column definitions.");
         var definitions = await metadata.ReadColumnDefinitionsAsync(ct);
         var longestTag = SeedPlan.ColumnProbeTag(plan.RunId);
         foreach (var column in columns)
@@ -30,13 +31,15 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
             if (new DriveInfo(volume).AvailableFreeSpace < plan.Files.Max(file => file.Bytes))
                 throw new ToolException("The scratch volume must have enough space for the largest test file.");
 
+            var totalBytes = plan.TotalBytes;
             await using var manifest = ScratchDisk.Open(manifestPath, FileMode.CreateNew);
             await AppendAsync(manifest, new
             {
                 phase = "plan", schema = 1, plan.RunId, targetContainer = container, rootFolder = plan.Folders[0].Path,
-                files = plan.Files.Count, folders = plan.Folders.Count, bytes = plan.TotalBytes, columns
+                files = plan.Files.Count, folders = plan.Folders.Count, bytes = totalBytes, columns
             });
 
+            diagnostics?.WriteLine($"Seed: creating and tagging {plan.Folders.Count} folders for {plan.Files.Count} files.");
             var folderIds = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 0; i < plan.Folders.Count; i++)
             {
@@ -50,14 +53,17 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
                     throw new ToolException("Graph did not return the new test folder.");
                 folderIds.Add(folder.Path, item.Id);
                 await TagAsync(manifest, item, columns, plan.Tag(ItemKind.Folder, i), ct);
+                diagnostics?.WriteLine($"Seed folders completed: {i + 1}/{plan.Folders.Count}.");
             }
 
             var payloadPath = Path.Combine(workspace, "payload.bin");
+            long completedBytes = 0;
             for (var i = 0; i < plan.Files.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 var file = plan.Files[i];
                 var parentId = folderIds[file.ParentPath];
+                diagnostics?.WriteLine($"Seed file {i + 1}/{plan.Files.Count}: generating {file.Bytes} bytes.");
                 var payload = ScratchDisk.Open(payloadPath, FileMode.CreateNew);
                 try
                 {
@@ -66,11 +72,14 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
                         var hash = await WritePayloadAsync(payload, file.Bytes, ct);
                         payload.Position = 0;
                         await AppendAsync(manifest, new { phase = "intent", kind = "file", file.Path, parentId, file.Bytes, sha256 = hash });
+                        diagnostics?.WriteLine($"Seed file {i + 1}/{plan.Files.Count}: uploading {file.Bytes} bytes.");
                         var item = await target.WriteFileAsync(parentId, file.Name, existing: null, payload, ct);
                         await RecordCreatedAsync(manifest, item, file.Path, parentId, "file");
                         if (item.Kind != ItemKind.File || item.Size != file.Bytes)
                             throw new ToolException("Graph returned an unexpected item or size for the uploaded test file.");
                         await TagAsync(manifest, item, columns, plan.Tag(ItemKind.File, i), ct);
+                        completedBytes += file.Bytes;
+                        diagnostics?.WriteLine($"Seed files completed: {i + 1}/{plan.Files.Count} ({completedBytes}/{totalBytes} bytes).");
                     }
                 }
                 finally
@@ -79,8 +88,8 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
                 }
             }
 
-            await AppendAsync(manifest, new { phase = "complete", files = plan.Files.Count, folders = plan.Folders.Count, bytes = plan.TotalBytes });
-            return new SeedResult(plan.RunId, plan.Folders[0].Path, plan.Files.Count, plan.Folders.Count, plan.TotalBytes, manifestPath);
+            await AppendAsync(manifest, new { phase = "complete", files = plan.Files.Count, folders = plan.Folders.Count, bytes = totalBytes });
+            return new SeedResult(plan.RunId, plan.Folders[0].Path, plan.Files.Count, plan.Folders.Count, totalBytes, manifestPath);
         }
         finally
         {
