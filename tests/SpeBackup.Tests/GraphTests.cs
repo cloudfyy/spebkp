@@ -759,6 +759,33 @@ public sealed class GraphTests
         Assert.DoesNotContain("@odata.", saved);
     }
 
+    [Fact]
+    public async Task Folder_column_update_uses_the_list_item_fields_endpoint_and_its_etag()
+    {
+        using var client = Client(
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/testFolder");
+                Assert.Equal(HttpMethod.Get, request.Method);
+                Assert.Equal("?$expand=listItem($expand=fields)", request.RequestUri?.Query);
+                return Json("""{"id":"testFolder","folder":{},"listItem":{"eTag":"\"folder-fields\"","fields":{}}}""");
+            },
+            request =>
+            {
+                AssertGraph(request, "/v1.0/drives/b%21fixture/items/testFolder/listItem/fields");
+                Assert.Equal(HttpMethod.Patch, request.Method);
+                Assert.Equal("\"folder-fields\"", Assert.Single(request.Headers.IfMatch).ToString());
+                Assert.NotNull(request.Content);
+                using var body = JsonDocument.Parse(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                Assert.Equal("seed-tag", body.RootElement.GetProperty("FixtureTag").GetString());
+                return Json("{}");
+            });
+        var drive = new GraphDrive(client, Cloud.China, new FakeToken(Graph), "b!fixture");
+        var folder = await drive.ReadItemFieldsAsync("testFolder", ItemKind.Folder, default);
+        await drive.PatchItemFieldsAsync(folder.Item.Id, folder.RequireConditionalETag(),
+            new Dictionary<string, JsonElement> { ["FixtureTag"] = JsonSerializer.SerializeToElement("seed-tag") }, default);
+    }
+
     [Theory]
     [InlineData("moved", null, "changed")]
     [InlineData(null, "unrelated", "changed")]

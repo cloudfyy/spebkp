@@ -24,15 +24,7 @@ try
     command = Command.Parse(args);
     var ct = stop.Token;
     var cloud = Cloud.ForSetting(Environment.GetEnvironmentVariable("SPE_CLOUD"));
-    using var http = new HttpClient(new SocketsHttpHandler
-    {
-        AllowAutoRedirect = false,
-        UseCookies = false,
-        ConnectTimeout = TimeSpan.FromSeconds(30)
-    })
-    {
-        Timeout = TimeSpan.FromMinutes(5)
-    };
+    using var http = GraphDrive.CreateHttpClient();
 
     if (command.Provisioning is { } provisioning)
     {
@@ -44,7 +36,7 @@ try
     }
 
     var services = new AzureServices(cloud);
-    var storage = services.Storage();
+    var storage = AzureObjects.Connect(cloud, services.Identity);
     logContainer = storage.Logs;
     var archive = new Archive(storage.Objects, Format.ScopeKey(command.Container));
 

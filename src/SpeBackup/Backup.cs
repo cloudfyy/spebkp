@@ -2,8 +2,6 @@ using System.Security.Cryptography;
 
 namespace SpeBackup;
 
-internal sealed class CursorExpiredException : Exception;
-
 internal sealed class BackupEngine(
     Archive archive, ISourceDrive source, ScratchDisk scratch, TextWriter diagnostics, TransferLimits? limits = null)
 {

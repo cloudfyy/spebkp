@@ -8,10 +8,17 @@ operator setup.
 
 ## Code and infrastructure
 
+`SpeBackup` and `SpeSeed` are separate executables. Both reference
+`SpeBackup.Core`, an in-repository class library for Azure credentials,
+SPE Graph access, transfer and metadata types, and scratch I/O. It grants
+internal access to the two executables and the test project. The backup
+executable still owns Blob archive storage and its backup/restore workflows.
+
 | Area | Entry points |
 |---|---|
-| CLI and configuration | [Program.cs](../src/SpeBackup/Program.cs), [AzureServices.cs](../src/SpeBackup/AzureServices.cs) |
-| SPE and backup workflow | [GraphDrive.cs](../src/SpeBackup/GraphDrive.cs), [Backup.cs](../src/SpeBackup/Backup.cs), [Archive.cs](../src/SpeBackup/Archive.cs) |
+| CLI and shared Azure configuration | [Program.cs](../src/SpeBackup/Program.cs), [AzureServices.cs](../src/SpeBackup.Core/AzureServices.cs) |
+| SPE access and backup workflow | [GraphDrive.cs](../src/SpeBackup.Core/GraphDrive.cs), [Backup.cs](../src/SpeBackup/Backup.cs), [Archive.cs](../src/SpeBackup/Archive.cs) |
+| Synthetic test data | [SpeSeed](../src/SpeSeed/), [shared SPE library](../src/SpeBackup.Core/) |
 | Restore and logs | [Restore.cs](../src/SpeBackup/Restore.cs), [FileMetadataRestore.cs](../src/SpeBackup/FileMetadataRestore.cs), [OperationLog.cs](../src/SpeBackup/OperationLog.cs) |
 | Azure infrastructure | [main.bicep](../infra/main.bicep), [resource modules](../infra/modules), [schedules.bicep](../infra/schedules.bicep) |
 | Hybrid Worker | [PowerShell Runbook launcher](../infra/runbooks/hybrid-launcher.ps1), [worker dispatch](../scripts/Invoke-SpeHybridWorker.ps1), [backup schedule script](../scripts/Invoke-SpeBackup.ps1) |
@@ -121,7 +128,7 @@ checkpoint's current-file restore.
 
 Sensitivity-labeled files can restrict app-only writes. After process failure,
 backup resumes from the last committed checkpoint, not a saved Graph page.
-The [download workspace](../src/SpeBackup/ScratchDisk.cs) independently resumes
+The [download workspace](../src/SpeBackup.Core/ScratchDisk.cs) independently resumes
 large SPE and Blob downloads from locally confirmed ranges. It flushes bytes
 before advancing each marker and checks source versions. The local
 [restore journal](../src/SpeBackup/RestoreJournal.cs) fixes the plan, records

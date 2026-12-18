@@ -2,6 +2,8 @@ using System.Text.Json.Serialization;
 
 namespace SpeBackup;
 
+internal enum ConflictMode { Skip, Rename, Overwrite, Version }
+
 internal enum RestoreAction { KeepFolder, CreateFolder, CreateFile, SkipFile, RenameFile, ReplaceFile }
 
 internal sealed record RestoreStep(

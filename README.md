@@ -111,3 +111,11 @@ az deployment group create --resource-group $resourceGroup --mode Incremental --
 ```
 
 [Development guide](docs/development.md) · [Detailed configuration](docs/configuration.md)
+
+## Generate SPE test data
+
+`SpeSeed` is a separate executable. Both tools use
+[SpeBackup.Core](src/SpeBackup.Core/) for Graph authentication, file uploads,
+and metadata handling. See
+[generate SPE test data](docs/configuration.md#generate-spe-test-data) for
+the 200-file plan, existing column requirements, and cleanup manifest.

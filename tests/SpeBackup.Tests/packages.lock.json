@@ -265,10 +265,23 @@
       "spebackup": {
         "type": "Project",
         "dependencies": {
-          "Azure.Identity": "[1.21.0, )",
-          "Azure.Security.KeyVault.Secrets": "[4.8.0, )",
           "Azure.Storage.Blobs": "[12.29.1, )",
           "Serilog": "[4.3.0, )",
+          "SpeBackup.Core": "[1.0.0, )",
+          "System.CommandLine": "[2.0.6, )"
+        }
+      },
+      "spebackup.core": {
+        "type": "Project",
+        "dependencies": {
+          "Azure.Identity": "[1.21.0, )",
+          "Azure.Security.KeyVault.Secrets": "[4.8.0, )"
+        }
+      },
+      "speseed": {
+        "type": "Project",
+        "dependencies": {
+          "SpeBackup.Core": "[1.0.0, )",
           "System.CommandLine": "[2.0.6, )"
         }
       }

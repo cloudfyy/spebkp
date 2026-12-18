@@ -11,7 +11,7 @@ using Azure.Identity;
 namespace SpeBackup;
 
 internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential credential, string? container)
-    : ISourceDrive, ITargetDrive
+    : ISourceDrive, ITargetDrive, IItemMetadataTarget
 {
     private const int ChunkSize = 32 * 320 * 1024;
     private const int MaxRetries = 4;
@@ -23,6 +23,16 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     private string storage => $"{ContainersPath}/{Segment(ContainerId)}";
     private long throttleUntil;
     private enum RetryPolicy { None, ThrottledOnly, Transient }
+
+    public static HttpClient CreateHttpClient() => new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        ConnectTimeout = TimeSpan.FromSeconds(30)
+    })
+    {
+        Timeout = TimeSpan.FromMinutes(5)
+    };
 
     public async Task<(string Id, string Status)> CreateTargetAsync(string displayName, Guid typeId, CancellationToken ct)
     {
@@ -316,7 +326,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         await Parallel.ForEachAsync(files, new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = ct },
             async (entry, token) =>
             {
-                var (item, state) = await ReadFileAndFieldsAsync(entry.Id, token);
+                var (item, state) = await ReadItemAndFieldsAsync(entry.Id, ItemKind.File, token);
                 var unchanged = entry.CTag is not null ? Text(item, "cTag") == entry.CTag :
                     entry.ETag is not null && state.Item.ETag == entry.ETag;
                 if (!unchanged || state.Item.Size != entry.Size)
@@ -340,28 +350,28 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         return new FileMetadataReport(ContainerId, columns, new Dictionary<string, FileMetadata>(captured, StringComparer.Ordinal));
     }
 
-    public async Task<FileFieldState> ReadFileFieldsAsync(string itemId, CancellationToken ct) =>
-        (await ReadFileAndFieldsAsync(itemId, ct)).State;
+    public async Task<ItemFieldState> ReadItemFieldsAsync(string itemId, ItemKind kind, CancellationToken ct) =>
+        (await ReadItemAndFieldsAsync(itemId, kind, ct)).State;
 
-    public async Task PatchFileFieldsAsync(string itemId, string listItemETag, Dictionary<string, JsonElement> changes, CancellationToken ct)
+    public async Task PatchItemFieldsAsync(string itemId, string listItemETag, Dictionary<string, JsonElement> changes, CancellationToken ct)
     {
         using var response = await SendGraphAsync(HttpMethod.Patch, Endpoint($"{drive}/items/{Segment(itemId)}/listItem/fields"), ct,
             () => JsonContent.Create(changes), ifMatch: listItemETag);
         if (response.StatusCode == HttpStatusCode.PreconditionFailed)
-            throw new ToolException("The target file changed before its metadata could be updated (HTTP 412). Preview again; earlier updates may have applied.");
+            throw new ToolException("The target item changed before its metadata could be updated (HTTP 412). Earlier updates may have applied.");
         if (response.StatusCode != HttpStatusCode.OK)
-            throw new ToolException($"Could not update file column values (HTTP {(int)response.StatusCode}). Preview again; earlier updates may have applied.");
+            throw new ToolException($"Could not update item column values (HTTP {(int)response.StatusCode}). Earlier updates may have applied.");
     }
 
-    private async Task<(JsonElement Item, FileFieldState State)> ReadFileAndFieldsAsync(string id, CancellationToken ct)
+    private async Task<(JsonElement Item, ItemFieldState State)> ReadItemAndFieldsAsync(string id, ItemKind kind, CancellationToken ct)
     {
-        var properties = await GetObjectAsync($"{drive}/items/{Segment(id)}?$expand=listItem($expand=fields)", "read file metadata", ct);
+        var properties = await GetObjectAsync($"{drive}/items/{Segment(id)}?$expand=listItem($expand=fields)", "read item metadata", ct);
         var item = ReadTarget(properties);
         var listItem = Property(properties, "listItem");
         var fields = Property(listItem, "fields");
-        if (item.Id != id || item.Kind != ItemKind.File || HasObject(properties, "deleted") || fields.ValueKind != JsonValueKind.Object)
-            throw new ToolException("Graph did not return the expected file and list item fields.");
-        return (properties, new FileFieldState(item, Text(listItem, "eTag") ?? Text(listItem, "@odata.etag"), fields));
+        if (item.Id != id || item.Kind != kind || HasObject(properties, "deleted") || fields.ValueKind != JsonValueKind.Object)
+            throw new ToolException("Graph did not return the expected drive item and list item fields.");
+        return (properties, new ItemFieldState(item, Text(listItem, "eTag") ?? Text(listItem, "@odata.etag"), fields));
     }
 
     private static DateTimeOffset? MetadataTime(JsonElement item, string name) => Property(item, name) switch

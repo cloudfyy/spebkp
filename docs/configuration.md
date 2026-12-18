@@ -1038,6 +1038,71 @@ writes instead of starting another restore. A failed backup does not
 advance its committed checkpoint. Azure Blob Storage and Key Vault use
 the bounded retry policies of their Azure SDKs.
 
+## Generate SPE test data
+
+`SpeSeed` is a separate executable. It uses the same
+[SPE class library](../src/SpeBackup.Core/) as the backup and restore tool
+for authentication, Graph paging and retry handling, upload sessions, and
+conditional item metadata updates. It does not create containers or
+columns, overwrite existing items, delete anything, or write backups.
+
+Publish it separately from the backup application:
+
+```powershell
+dotnet restore .\SpeBackup.slnx --locked-mode
+dotnet publish .\src\SpeSeed\SpeSeed.csproj -c Release -r linux-x64 --self-contained false `
+    --no-restore -o .\artifacts\spe-seed
+```
+
+Transfer the whole publish directory, including `SpeBackup.Core.dll`.
+
+Run on an authorized .NET 10 host. For the Worker, stage the published
+directory separately so it does not replace the backup application. Use
+an application authorized to write to a **test SPE container only**.
+The tool reads the existing `SPE_RESTORE_*` credential settings, not
+`SPE_BACKUP_*`. Certificate authentication works with
+`SPE_CLOUD`, `SPE_TENANT_ID`, `SPE_RESTORE_CLIENT_ID`, and
+`SPE_RESTORE_CERTIFICATE_PATH`, plus the optional registered
+`SPE_RESTORE_CERTIFICATE_THUMBPRINT`. Use the required SPE container-type
+permissions to read the column definitions, upload content, and update
+item fields. Keep the PEM on the Worker and use the Worker account to read it.
+
+Set `SPE_SCRATCH_DIR` to an existing protected scratch directory. Supply
+one or more **existing writable plain text columns** by internal name
+(use test columns that accept at least 64 characters). The tool checks
+them before creating anything. Replace the sample column names below.
+Set the target container ID privately:
+
+```bash
+read -r -p 'Authorized test SPE container ID: ' target
+manifest="$SPE_SCRATCH_DIR/seed-test.local.jsonl"
+
+# Offline preview; does not create a manifest or contact Azure.
+./SpeSeed --target-container "$target" --column FixtureTag --column FixtureLabel \
+  --manifest "$manifest"
+
+# After reviewing the target and size limits, generate and upload.
+./SpeSeed --target-container "$target" --column FixtureTag --column FixtureLabel \
+  --manifest "$manifest" --apply
+```
+
+Each apply starts in a new `spe-seed-<runId>` folder with 12 randomly named
+subfolders, including nested folders. Every folder and file receives a
+test tag in each selected column. The 200 generated binary files include
+180 files of 32–256 KiB, 15 of 1–8 MiB, 4 of 32–128 MiB, and exactly one
+1 GiB file. Total content is less than 2 GiB. Only one file is generated
+on the local disk at a time; large files use the existing chunked upload
+path. Run before starting backup jobs on the test container.
+
+Keep the private JSONL manifest outside Git and choose a new path for
+each apply. The `created` records list the container-relative paths and
+the Graph item IDs of both folders and files. `intent` records retain
+attempted paths and file content hashes; a `tagged` record means the
+metadata was read back successfully. If a run fails, keep the manifest:
+an `intent` without `created` is not proof that no object was created.
+Inspect those paths in the named test container before cleanup. The tool
+never deletes SPE data.
+
 ## Run logs
 
 Each parsed command writes a local Serilog file named

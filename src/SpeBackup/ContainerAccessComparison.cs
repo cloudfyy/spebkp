@@ -54,8 +54,6 @@ internal enum ContainerAccessMatchStatus
     SourceNotListed, UnsupportedSource, AlreadyMatches, NotListedInTarget, TargetRoleConflict
 }
 
-internal enum TargetUserState { ActiveMember, Disabled, Guest, NotFound, UnsupportedUserType }
-
 internal sealed record ContainerAccessMatch(int Row, ContainerRole? SourceRole, ContainerRole? TargetRole, ContainerAccessMatchStatus Status,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] TargetUserState? TargetIdentity = null);
 
