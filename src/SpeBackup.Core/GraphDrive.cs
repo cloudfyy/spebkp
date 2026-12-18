@@ -18,6 +18,7 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
     private const string ContainersPath = "storage/fileStorage/containers";
     public string ContainerId => container ?? throw new ToolException("This operation requires an existing SPE container.");
     public event Action<long, long>? UploadRangeAcknowledged;
+    public event Action<UploadSessionFailure>? UploadSessionFailed;
     public event Action<int, TimeSpan, HttpStatusCode?>? RetryScheduled;
     private string drive => $"drives/{Segment(ContainerId)}";
     private string storage => $"{ContainersPath}/{Segment(ContainerId)}";
@@ -614,6 +615,8 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
                     ["@microsoft.graph.conflictBehavior"] = existing is null ? "fail" : "replace"
                 }
             }), ifMatch: etag);
+        if (created.StatusCode != HttpStatusCode.OK && UploadSessionFailed is { } report)
+            report(await UploadSessionError.ReadAsync(created, content.Length, ct));
         Require(created, "create an upload session", HttpStatusCode.OK);
         var upload = UploadLink(Text(await ReadObjectAsync(created, ct), "uploadUrl"));
         if (resume is not null)

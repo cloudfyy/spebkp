@@ -203,6 +203,30 @@ public sealed class SeedDataTests : IDisposable
         Assert.Contains("manifest at line 2", error.Message);
     }
 
+    [Fact]
+    public void Upload_session_failure_saves_a_separate_private_diagnostic_without_overwriting()
+    {
+        var manifest = Path.Combine(work.FullName, "seed.local.jsonl");
+        var log = Path.Combine(work.FullName, "seed.local.upload-error.json");
+        using var messages = new StringWriter();
+        SeedRun.SaveUploadSessionFailure(manifest, new UploadSessionFailure(400, 44000000, null, null,
+            ErrorCode: "invalidRequest", Message: "Unsupported upload option."), messages);
+
+        var saved = File.ReadAllText(log);
+        using var json = JsonDocument.Parse(saved);
+        Assert.Equal("createUploadSession", json.RootElement.GetProperty("operation").GetString());
+        var failure = json.RootElement.GetProperty("failure");
+        Assert.Equal(400, failure.GetProperty("httpStatus").GetInt32());
+        Assert.Equal("Unsupported upload option.", failure.GetProperty("message").GetString());
+        Assert.False(File.Exists(manifest));
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(log));
+
+        SeedRun.SaveUploadSessionFailure(manifest, new UploadSessionFailure(403, 44000000, null, null), messages);
+        Assert.Equal(saved, File.ReadAllText(log));
+        Assert.Contains("could not save the private upload-session diagnostic", messages.ToString());
+    }
+
     private static SeedPlan SmallPlan()
     {
         var runId = Format.NewId();

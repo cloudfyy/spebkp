@@ -50,6 +50,10 @@ internal sealed class UploadSessionState(string url, bool commitAttempted = fals
 internal sealed record UploadResume(UploadSessionState? Session, Func<UploadSessionState, CancellationToken, Task> SaveAsync);
 internal sealed class UploadSessionExpiredException : Exception;
 
+internal sealed record UploadSessionFailure(
+    int HttpStatus, long FileBytes, Guid? RequestId, DateTimeOffset? ResponseDate,
+    string? ErrorCode = null, string? InnerErrorCode = null, string? Message = null, string? DetailsUnavailable = null);
+
 internal interface ITargetDrive
 {
     Task<string> RootIdAsync(CancellationToken ct);

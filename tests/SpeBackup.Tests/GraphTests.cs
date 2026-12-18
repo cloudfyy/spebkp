@@ -227,6 +227,65 @@ public sealed class GraphTests
         Assert.Equal(((long)boundary, large.Length), Assert.Single(acknowledged));
     }
 
+    [Fact]
+    public async Task A_rejected_upload_session_reports_redacted_graph_details_without_changing_the_failure()
+    {
+        var requestId = Guid.NewGuid();
+        var containerId = "b!" + Guid.NewGuid().ToString("N");
+        const string privateUri = "https://transfer.example.invalid/session?ticket=synthetic-ticket";
+        const string privateToken = "synthetic-credential";
+        using var client = Client(request =>
+        {
+            AssertGraph(request, "/v1.0/drives/b%21fixture/items/root:/Large.txt:/createUploadSession");
+            Assert.Equal(HttpMethod.Post, request.Method);
+            return Json(JsonSerializer.Serialize(new
+            {
+                error = new
+                {
+                    code = "invalidRequest",
+                    message = $"Unsupported upload option for {containerId} at {privateUri}. Bearer {privateToken}",
+                    innerError = new Dictionary<string, object> { ["code"] = "invalidUploadSession", ["request-id"] = requestId }
+                }
+            }), HttpStatusCode.BadRequest);
+        });
+        var drive = Drive(client);
+        var failures = new List<UploadSessionFailure>();
+        drive.UploadSessionFailed += failures.Add;
+        using var payload = new MemoryStream(new byte[32 * 320 * 1024 + 1]);
+
+        var error = await Assert.ThrowsAsync<ToolException>(() => drive.WriteFileAsync("root", "Large.txt", null, payload, default));
+        Assert.Equal("Could not create an upload session (HTTP 400).", error.Message);
+        var failure = Assert.Single(failures);
+        Assert.Equal(400, failure.HttpStatus);
+        Assert.Equal(payload.Length, failure.FileBytes);
+        Assert.Equal(requestId, failure.RequestId);
+        Assert.Equal("invalidRequest", failure.ErrorCode);
+        Assert.Equal("invalidUploadSession", failure.InnerErrorCode);
+        var message = Assert.IsType<string>(failure.Message);
+        Assert.Contains("Unsupported upload option", message);
+        Assert.DoesNotContain(privateUri, message);
+        Assert.DoesNotContain(privateToken, message);
+        Assert.DoesNotContain(containerId, message);
+    }
+
+    [Theory]
+    [InlineData(0, "not valid JSON")]
+    [InlineData(32768, "exceeded the diagnostic size limit")]
+    public async Task Unreadable_upload_session_diagnostics_preserve_the_http_failure(int size, string reason)
+    {
+        using var client = Client(_ => Json(size == 0 ? "<html>error</html>" : new string('x', size), HttpStatusCode.BadRequest));
+        var drive = Drive(client);
+        var failures = new List<UploadSessionFailure>();
+        drive.UploadSessionFailed += failures.Add;
+        using var payload = new MemoryStream(new byte[32 * 320 * 1024 + 1]);
+
+        var error = await Assert.ThrowsAsync<ToolException>(() => drive.WriteFileAsync("root", "Large.txt", null, payload, default));
+        Assert.Contains("HTTP 400", error.Message);
+        var failure = Assert.Single(failures);
+        Assert.Null(failure.Message);
+        Assert.Contains(reason, failure.DetailsUnavailable);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

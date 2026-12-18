@@ -50,6 +50,7 @@ root.SetAction((parse, ct) => RunAsync(async () =>
     var drive = await OpenSeedDriveAsync(http, cloud, readSetting, container, configuration?.Retry, ct);
     drive.UploadRangeAcknowledged += static (bytes, total) =>
         Console.Error.WriteLine($"Seed current file: {bytes}/{total} bytes acknowledged by the upload session.");
+    drive.UploadSessionFailed += failure => SeedRun.SaveUploadSessionFailure(manifest, failure, Console.Error);
     var result = await new SeedRun(drive, drive, scratch, Console.Error).ApplyAsync(plan, container, columns, manifest, ct);
     Console.WriteLine(JsonSerializer.Serialize(result, Format.Json));
     return 0;

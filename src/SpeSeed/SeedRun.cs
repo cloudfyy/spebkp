@@ -120,6 +120,23 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
         manifest.Flush(flushToDisk: true);
     }
 
+    internal static void SaveUploadSessionFailure(string manifestPath, UploadSessionFailure failure, TextWriter diagnostics)
+    {
+        var path = Path.ChangeExtension(manifestPath, ".upload-error.json");
+        try
+        {
+            using var log = ScratchDisk.Open(path, FileMode.CreateNew);
+            JsonSerializer.Serialize(log, new { operation = "createUploadSession", timeUtc = DateTimeOffset.UtcNow, failure }, Format.Json);
+            log.Flush(flushToDisk: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            diagnostics.WriteLine("Seed: could not save the private upload-session diagnostic. Check permissions and choose a new manifest path before retrying.");
+            return;
+        }
+        diagnostics.WriteLine("Seed: upload-session error details saved in the .upload-error.json file beside the cleanup manifest.");
+    }
+
     internal static async Task<string> WritePayloadAsync(Stream destination, long bytes, CancellationToken ct)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);

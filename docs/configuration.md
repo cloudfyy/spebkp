@@ -1162,6 +1162,15 @@ files, current file generation or upload, and bytes acknowledged for
 large uploads. A folder or file counts as complete after its tags have
 been verified. The final JSON result remains on standard output.
 
+If Graph rejects creation of an upload session, Seed writes a private
+diagnostic beside the cleanup manifest (for example,
+`seed-fixture.local.upload-error.json` for `seed-fixture.local.jsonl`).
+It records the HTTP status, Graph error codes, redacted error message,
+request ID when available, and file size. It does not record access
+tokens, upload URLs, or the raw response. Keep it outside Git and review
+it for sensitive service details before sharing. A rejected request is
+still reported as a failure even if its diagnostic could not be saved.
+
 Keep the private JSONL manifest outside Git and choose a new path for
 each apply. The `created` records list the container-relative paths and
 the Graph item IDs of both folders and files. `intent` records retain
