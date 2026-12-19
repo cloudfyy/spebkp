@@ -268,7 +268,7 @@ sudo -u hweautomation /opt/spe-seed/app/SpeSeed --config /etc/spe-seed/seed.loca
 
 上传时会在标准错误显示目录和文件进度、大文件已确认的分块字节数，以及请求重试的原因和等待时间。文件的标签经读回确认后才计入完成数；最终结果仍以 JSON 输出到标准输出。重试不会重新启动整批上传；请求结果不确定时，保留私有清单并核对容器后再处理。
 
-如果 Graph 拒绝创建分块上传会话，Seed 会在清单旁生成私有 `*.upload-error.json`，记录 HTTP 状态、Graph 错误代码、脱敏错误说明、请求 ID 和文件大小。它不是清理清单，不要提交到 Git；分享前先核对其中的详细信息。
+如果 Graph 拒绝创建分块上传会话，Seed 会在终端的标准错误显示 Graph 错误代码、脱敏错误说明（或无法获取详情的原因）和请求 ID（如有）。清单旁仍会生成私有 `*.upload-error.json`，记录 HTTP 状态、诊断详情和文件大小。不要把诊断文件提交到 Git；分享前先核对日志和终端输出。
 
 上传完成后再执行备份验证。保留私有 JSONL 清单，后续可按[清理步骤](./configuration.md#clean-up-uploaded-test-files)回收本次上传的文件。再次生成时先换一个清单路径，不能覆盖旧清单。
 

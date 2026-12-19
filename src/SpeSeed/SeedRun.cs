@@ -122,6 +122,15 @@ internal sealed class SeedRun(ITargetDrive target, IItemMetadataTarget metadata,
 
     internal static void SaveUploadSessionFailure(string manifestPath, UploadSessionFailure failure, TextWriter diagnostics)
     {
+        if (failure.ErrorCode is { } code)
+            diagnostics.WriteLine($"Seed upload session error code: {code}");
+        if (failure.InnerErrorCode is { } innerCode)
+            diagnostics.WriteLine($"Seed upload session inner error code: {innerCode}");
+        if ((failure.Message ?? failure.DetailsUnavailable) is { } detail)
+            diagnostics.WriteLine($"Seed upload session detail: {detail}");
+        if (failure.RequestId is { } requestId)
+            diagnostics.WriteLine($"Seed upload session request ID: {requestId:D}");
+
         var path = Path.ChangeExtension(manifestPath, ".upload-error.json");
         try
         {

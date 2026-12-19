@@ -204,13 +204,20 @@ public sealed class SeedDataTests : IDisposable
     }
 
     [Fact]
-    public void Upload_session_failure_saves_a_separate_private_diagnostic_without_overwriting()
+    public void Upload_session_failure_prints_details_and_saves_a_private_diagnostic_without_overwriting()
     {
         var manifest = Path.Combine(work.FullName, "seed.local.jsonl");
         var log = Path.Combine(work.FullName, "seed.local.upload-error.json");
+        var requestId = Guid.NewGuid();
         using var messages = new StringWriter();
-        SeedRun.SaveUploadSessionFailure(manifest, new UploadSessionFailure(400, 44000000, null, null,
-            ErrorCode: "invalidRequest", Message: "Unsupported upload option."), messages);
+        SeedRun.SaveUploadSessionFailure(manifest, new UploadSessionFailure(400, 44000000, requestId, null,
+            ErrorCode: "invalidRequest", InnerErrorCode: "invalidUploadSession", Message: "Unsupported upload option."), messages);
+
+        var output = messages.ToString();
+        Assert.Contains("Seed upload session error code: invalidRequest", output);
+        Assert.Contains("Seed upload session inner error code: invalidUploadSession", output);
+        Assert.Contains("Seed upload session detail: Unsupported upload option.", output);
+        Assert.Contains($"Seed upload session request ID: {requestId:D}", output);
 
         var saved = File.ReadAllText(log);
         using var json = JsonDocument.Parse(saved);
@@ -222,8 +229,11 @@ public sealed class SeedDataTests : IDisposable
         if (!OperatingSystem.IsWindows())
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(log));
 
-        SeedRun.SaveUploadSessionFailure(manifest, new UploadSessionFailure(403, 44000000, null, null), messages);
+        messages.GetStringBuilder().Clear();
+        SeedRun.SaveUploadSessionFailure(manifest, new UploadSessionFailure(403, 44000000, null, null,
+            DetailsUnavailable: "Graph did not provide an error body."), messages);
         Assert.Equal(saved, File.ReadAllText(log));
+        Assert.Contains("Seed upload session detail: Graph did not provide an error body.", messages.ToString());
         Assert.Contains("could not save the private upload-session diagnostic", messages.ToString());
     }
 
