@@ -110,7 +110,8 @@ After reviewing the schedule preview:
 az deployment group create --resource-group $resourceGroup --mode Incremental --template-file .\infra\schedules.bicep --parameters @scheduleParams
 ```
 
-[Development guide](docs/development.md) · [Detailed configuration](docs/configuration.md)
+[Development guide](docs/development.md) · [Detailed configuration](docs/configuration.md) ·
+[Backup and archive format](docs/backup-format.md)
 
 ## Generate SPE test data
 
