@@ -283,7 +283,42 @@ sudo -u hweautomation /usr/bin/pwsh -NoLogo -NoProfile -NonInteractive \
 
 首次结果 `{"checkpoints":[],"months":[]}` 正常。它只证明 Worker 能读 Blob，不验证 SPE 登录，也不启动备份。
 
-**然后在 PC 主窗口发布 Runbook**，使用原部署输出的 Automation Account ID。如果设置 SPE 应用时切换了 Azure CLI 的租户，请先恢复步骤 1 的 Azure 部署租户登录：
+### 在 VM 上手动备份（不经 Runbook）
+
+Worker 安装完成、Blob 探测通过且备份应用的证书和 SPE 授权就绪后，在 VM 的 Bastion Bash 终端执行。脚本以 `hweautomation` 身份读取 `/etc/spe-backup/worker.json`，使用同一套备份认证，不需要另行 `az login`。先确认 `backup.containers` 只列出获准备份的容器：手动运行会备份其中的**所有容器**。
+
+1. 在当前终端定义下面的函数。它确认数据盘已挂载，并使用与 Runbook 相同的作业锁，避免与正在运行的任务冲突。
+
+   ```bash
+   run_spe_worker() (
+     set -euo pipefail
+     data_dir=$(sudo -u hweautomation /usr/bin/pwsh -NoLogo -NoProfile -NonInteractive \
+       -File /opt/spe-backup/Get-SpeWorkerDataDirectory.ps1 \
+       -ConfigurationPath /etc/spe-backup/worker.json)
+     sudo -u hweautomation /usr/bin/flock -n -E 75 "$data_dir/scratch/worker.lock" \
+       /usr/bin/pwsh -NoLogo -NoProfile -NonInteractive \
+       -File /opt/spe-backup/Invoke-SpeHybridWorker.ps1 \
+       -ExpectedDataDiskDirectory "$data_dir" -Operation "$1"
+   )
+   ```
+
+2. 立即运行一轮备份，不用等小时计划，也不会创建计划任务。首次备份建立全量基线，后续通常按 Delta 增量备份。成功时每个容器会输出一个 `checkpoint`。
+
+   ```bash
+   run_spe_worker Hourly
+   ```
+
+   若退出码是 `75`，表示其他 Worker 作业持有锁。等作业结束后再重试，不要删除锁文件。
+
+3. 备份成功后，在同一个终端校验每个容器的最新检查点。查看输出中的 `checkpoint` 和 `verification`，确认校验的是刚才的备份。这一步读取 Blob 归档，不会重新备份或修改 SPE。
+
+   ```bash
+   run_spe_worker Verify
+   ```
+
+### 通过 Automation Runbook 验证
+
+如需验证 Automation 调用链，在 PC 主窗口发布 Runbook，使用原部署输出的 Automation Account ID。如果设置 SPE 应用时切换了 Azure CLI 的租户，请先恢复步骤 1 的 Azure 部署租户登录：
 
 ```powershell
 az account set --subscription "$subscription"
@@ -297,8 +332,6 @@ az account set --subscription "$subscription"
 | `probe` | 作业完成，能列出检查点。此步骤验证 Automation 到 Worker 的路径。 |
 | 留空 | 先确认 `.cer`、Graph 同意和 SPE 容器类型授权；仅对获准的测试源运行，确认输出新检查点。首次成功备份为全量。 |
 | `verify` | 使用同一个 Worker 验证每个配置源的最新检查点、清单和归档内容，检查作业输出中的 `checkpoint` 和 `verification`。不会再启动备份或写 SPE，但会读取归档文件字节并产生日志。 |
-
-需要不经 Automation 验证归档时，在没有其他任务运行的情况下，VM 上可用同一个 Worker 脚本，把 `-Operation Probe` 改为 `-Operation Verify`。
 
 ## 7. 查看备份与日志，最后启用计划
 
