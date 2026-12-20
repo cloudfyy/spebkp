@@ -182,10 +182,13 @@ public sealed class GraphTests
         }
     }
 
-    [Fact]
-    public async Task Small_create_fails_on_conflict_and_large_upload_sends_exact_unauthenticated_ranges()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Small_create_fails_on_conflict_and_large_upload_sends_exact_unauthenticated_ranges(bool replace)
     {
         const int boundary = 32 * 320 * 1024;
+        var existing = replace ? new TargetItem("existing-file", ItemKind.File, 8, "\"original\"") : null;
         var acknowledged = new List<(long Bytes, long Total)>();
         using var client = Client(
             request =>
@@ -197,7 +200,20 @@ public sealed class GraphTests
             },
             request =>
             {
-                AssertGraph(request, "/v1.0/drives/b%21fixture/items/root:/Large.txt:/createUploadSession");
+                AssertGraph(request, replace
+                    ? "/v1.0/drives/b%21fixture/items/existing-file/createUploadSession"
+                    : "/v1.0/drives/b%21fixture/items/root:/Large.txt:/createUploadSession");
+                Assert.Equal(HttpMethod.Post, request.Method);
+                if (replace)
+                    Assert.Equal("\"original\"", Assert.Single(request.Headers.IfMatch).ToString());
+                else
+                    Assert.Empty(request.Headers.IfMatch);
+                Assert.NotNull(request.Content);
+                using var body = JsonDocument.Parse(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                var item = body.RootElement.GetProperty("item");
+                Assert.Equal(["@microsoft.graph.conflictBehavior", "name"], item.EnumerateObject().Select(property => property.Name));
+                Assert.Equal(replace ? "replace" : "fail", item.GetProperty("@microsoft.graph.conflictBehavior").GetString());
+                Assert.Equal("Large.txt", item.GetProperty("name").GetString());
                 return Json($$"""{"uploadUrl":"{{Transfer}}"}""");
             },
             request =>
@@ -223,7 +239,7 @@ public sealed class GraphTests
         Assert.Equal("file", (await drive.WriteFileAsync("root", "Sample.txt", null, zero, default)).Id);
         Assert.Empty(acknowledged);
         using var large = new MemoryStream(new byte[boundary + 3]);
-        Assert.Equal(large.Length, (await drive.WriteFileAsync("root", "Large.txt", null, large, default)).Size);
+        Assert.Equal(large.Length, (await drive.WriteFileAsync("root", "Large.txt", existing, large, default)).Size);
         Assert.Equal(((long)boundary, large.Length), Assert.Single(acknowledged));
     }
 

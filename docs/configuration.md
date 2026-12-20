@@ -1172,6 +1172,11 @@ raw Graph response. Keep the diagnostic outside Git and review it and
 the terminal output for sensitive service details before sharing. The
 error remains visible even if the diagnostic file cannot be saved.
 
+If an older build reports `400 invalidRequest` on the first large file,
+update the full Seed publish directory, including `SpeBackup.Core.dll`.
+Graph can reject an upload-session request when `name` comes before the
+`@microsoft.graph.conflictBehavior` annotation.
+
 Keep the private JSONL manifest outside Git and choose a new path for
 each apply. The `created` records list the container-relative paths and
 the Graph item IDs of both folders and files. `intent` records retain

@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Azure.Core;
 using Azure.Identity;
 
@@ -609,10 +610,11 @@ internal sealed class GraphDrive(HttpClient http, Cloud cloud, TokenCredential c
         using var created = await SendGraphAsync(HttpMethod.Post, Endpoint($"{path}/createUploadSession"), ct,
             () => JsonContent.Create(new
             {
-                item = new Dictionary<string, string>
+                item = new JsonObject
                 {
-                    ["name"] = name,
-                    ["@microsoft.graph.conflictBehavior"] = existing is null ? "fail" : "replace"
+                    // The upload-session parser expects the annotation before the item name.
+                    ["@microsoft.graph.conflictBehavior"] = existing is null ? "fail" : "replace",
+                    ["name"] = name
                 }
             }), ifMatch: etag);
         if (created.StatusCode != HttpStatusCode.OK && UploadSessionFailed is { } report)
